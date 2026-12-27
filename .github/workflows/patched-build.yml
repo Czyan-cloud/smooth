@@ -1,0 +1,151 @@
+name: Patched Windows build
+
+on:
+  schedule:
+    - cron: "0 2 * * *"   # 每天 10:00 北京时间检查一次上游
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要构建的上游 tag（留空 = 上游最新正式版）"
+        required: false
+      force:
+        description: "即使该版本已发布也重新构建"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  UPSTREAM: https://github.com/fursonek/smooth.git
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(git ls-remote --tags --refs "$UPSTREAM" | awk -F/ '{print $3}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG-patched" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"; echo "$TAG-patched 已发布，跳过"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"; echo "需要构建 $TAG"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kit
+
+      - name: 拉取上游源码
+        run: git clone --branch "$TAG" --depth 1 "$UPSTREAM" src
+
+      - name: 合入补丁
+        id: patch
+        working-directory: src
+        run: |
+          git config user.email ci@example.com; git config user.name ci
+          if git apply --3way ../kit/.patched/current.patch; then
+            echo "result=自动合入，无冲突" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::补丁在 $TAG 上有冲突，需要按 PORTING_SPEC.md 第 3 节手工移植"
+            git diff --name-only --diff-filter=U || true
+            exit 1
+          fi
+
+      - name: Rust 工具链
+        run: |
+          rustup toolchain install stable --profile minimal -c rustfmt,clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+
+      - name: cargo fmt
+        working-directory: src
+        run: cargo fmt --all --check
+
+      - name: i18n 校验
+        working-directory: src
+        run: python ../kit/.patched/verify_i18n.py
+
+      - name: clippy (-Dwarnings)
+        working-directory: src
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: 全量测试
+        working-directory: src
+        run: cargo test --workspace --locked 2>&1 | tee ../test.log
+
+      - name: Release 编译
+        working-directory: src
+        run: cargo build --release --locked -p smooth-shell
+
+      - name: 产物检查
+        id: art
+        shell: pwsh
+        run: |
+          $exe = "src/target/release/smooth.exe"
+          & $exe --version
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object FullName -like "*Hostx64\x64*" | Select-Object -First 1
+          $dlls = & $dumpbin.FullName /dependents $exe | Select-String '\.dll' | ForEach-Object { $_.ToString().Trim() }
+          $dlls | Out-File deps.txt
+          $bad = $dlls | Where-Object { $_ -match '(?i)libgcc|libstdc|libwinpthread|mingw|vcruntime|msvcp' }
+          if ($bad) { Write-Error "发现非系统运行时依赖: $bad"; exit 1 }
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          $passed = (Select-String -Path test.log -Pattern 'test result: ok\. (\d+) passed' -AllMatches).Matches | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Sum
+          "tests=$($passed.Sum)" >> $env:GITHUB_OUTPUT
+
+      - name: 发布 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp src/target/release/smooth.exe smooth.exe
+          (cd src && git diff HEAD) > "smooth-$TAG-fix.patch"
+          NOTES=$(cat <<NOTE
+          上游版本：$TAG（https://github.com/fursonek/smooth/releases/tag/$TAG）
+
+          SHA-256：\`${{ steps.art.outputs.sha }}\`
+
+          补丁：${{ steps.patch.outputs.result }}
+
+          校验：cargo fmt ✅ · i18n ✅ · clippy -Dwarnings ✅ · 测试 ${{ steps.art.outputs.tests }} 项通过 ✅ · 仅依赖系统 DLL ✅
+
+          依赖 DLL：
+          $(cat deps.txt)
+          NOTE
+          )
+          gh release delete "$TAG-patched" -R "$GITHUB_REPOSITORY" -y --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG-patched" smooth.exe "smooth-$TAG-fix.patch" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Smooth $TAG（含托盘与受保护窗口修复）" --notes "$NOTES"
+
+      - name: 失败时开 Issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create -R "$GITHUB_REPOSITORY" --title "构建 $TAG 失败" --body "运行日志：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || true
