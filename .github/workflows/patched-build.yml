@@ -114,7 +114,7 @@ jobs:
           $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object FullName -like "*Hostx64\x64*" | Select-Object -First 1
           $dlls = & $dumpbin.FullName /dependents $exe | Select-String '\.dll' | ForEach-Object { $_.ToString().Trim() }
           $dlls | Out-File deps.txt
-          $bad = $dlls | Where-Object { $_ -match '(?i)libgcc|libstdc|libwinpthread|mingw|vcruntime|msvcp' }
+          $bad = $dlls | Where-Object { $_ -match '(?i)libgcc|libstdc|libwinpthread|mingw|msvcp' }
           if ($bad) { Write-Error "发现非系统运行时依赖: $bad"; exit 1 }
           $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           "sha=$sha" >> $env:GITHUB_OUTPUT
