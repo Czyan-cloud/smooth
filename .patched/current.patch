@@ -1034,7 +1034,7 @@ index c413777..4b998ae 100644
      }
      pub fn copy(&self, t: &str) -> bool {
 diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
-index 208c439..97740e4 100644
+index 208c439..26cc3e1 100644
 --- a/crates/shell/src/app.rs
 +++ b/crates/shell/src/app.rs
 @@ -83,6 +83,8 @@ pub enum Tick {
@@ -1106,7 +1106,7 @@ index 208c439..97740e4 100644
          for t in smooth_core::tasks::opened(&st.tasks, &tasks).filter(|t| t.id.contains(":\\") && st.icons.borrow().contains_key(&t.id)) {
              // Its picture was looked for while there was no window to ask.
              self.to.loader.load(t.id.clone(), t.windows.first().copied());
-@@ -1719,6 +1727,14 @@ impl App {
+@@ -1719,6 +1727,12 @@ impl App {
                      }
                      Quick::Main => {
                          let _ = self.to.net.send(net::Cmd::Refresh);
@@ -1114,14 +1114,12 @@ index 208c439..97740e4 100644
 +                            tray::sync();
 +                        }
 +                    }
-+                    Quick::Tray => {
-+                        if !self.run.trial && self.st.cfg.general.replace_taskbar {
-+                            tray::sync();
-+                        }
++                    Quick::Tray if !self.run.trial && self.st.cfg.general.replace_taskbar => {
++                        tray::sync();
                      }
                      _ => {}
                  }
-@@ -2257,6 +2273,19 @@ pub fn start(run: Run) -> Result<()> {
+@@ -2257,6 +2271,19 @@ pub fn start(run: Run) -> Result<()> {
      Ok(())
  }
  
@@ -1141,7 +1139,7 @@ index 208c439..97740e4 100644
  fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
      (listening && playing).then_some(incoming)
  }
-@@ -2319,4 +2348,12 @@ mod tests {
+@@ -2319,4 +2346,12 @@ mod tests {
          assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
          assert!(!power_source_changed(None, None));
      }
