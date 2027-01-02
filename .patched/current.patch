@@ -1,72 +1,5 @@
-diff --git a/crates/platform/src/image.rs b/crates/platform/src/image.rs
-index f314253..a4eac90 100644
---- a/crates/platform/src/image.rs
-+++ b/crates/platform/src/image.rs
-@@ -197,6 +197,29 @@ fn premultiply(p: &mut Pixels) {
-         }
-     }
- }
-+fn monochrome(mask: &Pixels) -> Option<Pixels> {
-+    if mask.w == 0 || mask.h < 2 || mask.h % 2 != 0 {
-+        return None;
-+    }
-+    let (w, h) = (mask.w as usize, (mask.h / 2) as usize);
-+    if mask.bgra.len() < w * h * 8 {
-+        return None;
-+    }
-+    let mut bgra = vec![0u8; w * h * 4];
-+    for y in 0..h {
-+        for x in 0..w {
-+            let and = mask.bgra[(y * w + x) * 4] != 0;
-+            let xor = mask.bgra[((y + h) * w + x) * 4] != 0;
-+            let px = match (and, xor) {
-+                (false, false) => [0, 0, 0, 255],
-+                (false, true) | (true, true) => [255, 255, 255, 255],
-+                (true, false) => [0, 0, 0, 0],
-+            };
-+            bgra[(y * w + x) * 4..][..4].copy_from_slice(&px);
-+        }
-+    }
-+    Some(Pixels { w: mask.w, h: mask.h / 2, bgra })
-+}
- pub fn from_hicon(icon: HICON) -> Option<Pixels> {
-     unsafe {
-         let mut i = ICONINFO::default();
-@@ -205,7 +228,10 @@ pub fn from_hicon(icon: HICON) -> Option<Pixels> {
-         let mask = from_hbitmap(i.hbmMask);
-         let _ = DeleteObject(i.hbmColor.into());
-         let _ = DeleteObject(i.hbmMask.into());
--        let mut p = color?;
-+        let mut p = match color {
-+            Some(p) => p,
-+            None => return mask.as_ref().and_then(monochrome),
-+        };
-         if p.bgra.as_chunks::<4>().0.iter().all(|q| q[3] == 0) {
-             // An old icon without alpha: the mask says what is transparent.
-             let m = mask?;
-@@ -406,4 +432,20 @@ mod tests {
-         assert!(p.bgra.iter().all(|v| *v == 100));
-         assert_eq!(p.shrink(4, 4).bgra, vec![100; 64]);
-     }
-+    #[test]
-+    fn monochrome_icon_uses_and_and_xor_masks() {
-+        let mut mask = Pixels { w: 2, h: 4, bgra: vec![0; 2 * 4 * 4] };
-+        // Row 0 (AND): (0,0)=0 opaque, (1,0)=255 transparent; Row 1 (AND): (0,1)=0, (1,1)=255.
-+        mask.bgra[4] = 255;
-+        mask.bgra[12] = 255;
-+        // Row 2 (XOR): (0,0)=0 black, (1,0)=0 transparent; Row 3 (XOR): (0,1)=255 white, (1,1)=255 invert.
-+        mask.bgra[24] = 255;
-+        mask.bgra[28] = 255;
-+        let out = monochrome(&mask).unwrap();
-+        assert_eq!((out.w, out.h), (2, 2));
-+        assert_eq!(&out.bgra[0..4], &[0, 0, 0, 255]);
-+        assert_eq!(&out.bgra[4..8], &[0, 0, 0, 0]);
-+        assert_eq!(&out.bgra[8..12], &[255, 255, 255, 255]);
-+        assert_eq!(&out.bgra[12..16], &[255, 255, 255, 255]);
-+    }
- }
 diff --git a/crates/platform/src/tray.rs b/crates/platform/src/tray.rs
-index 916fe1c..3999301 100644
+index 21ddc93..fee4469 100644
 --- a/crates/platform/src/tray.rs
 +++ b/crates/platform/src/tray.rs
 @@ -1,7 +1,7 @@
@@ -116,8 +49,8 @@ index 916fe1c..3999301 100644
  }
  
  impl Icon {
-@@ -42,6 +57,18 @@ impl Icon {
-         (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32))
+@@ -44,6 +59,18 @@ impl Icon {
+         self.guid >> 32 == TAIL && matches!(self.guid as u32, 0x7820_AE73..=0x7820_AE76 | 0x7820_AE82)
      }
  
 +    /// Whether it belongs in the lists the user sees: also when Windows was told to hide it, or its picture
@@ -135,7 +68,7 @@ index 916fe1c..3999301 100644
      fn matches(&self, guid: u128, hwnd: isize, uid: u32) -> bool {
          if guid != 0 {
              self.guid == guid
-@@ -51,18 +78,47 @@ impl Icon {
+@@ -53,18 +80,47 @@ impl Icon {
      }
  }
  
@@ -189,8 +122,8 @@ index 916fe1c..3999301 100644
 +    tray_key("uid", r.uid)
  }
  
- #[derive(Clone, Debug, PartialEq)]
-@@ -127,7 +183,15 @@ impl Request {
+ /// If another live icon already uses `base`, pick the lowest free slot (`<base>#2`, `<base>#3`, …)
+@@ -143,7 +199,15 @@ impl Request {
  }
  fn parse(b: &[u8]) -> Option<Request> {
      let u = |at: usize| b.get(at..at + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
@@ -207,7 +140,7 @@ index 916fe1c..3999301 100644
      if u(0)? != 0x3475_3423 {
          return None;
      }
-@@ -195,7 +259,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
+@@ -211,7 +275,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
      // A program may have an icon named by GUID and one by number, with the same number in both. Only when a change fits none
      // of them is it for the one whose GUID was left out this time.
      let same = |i: &Icon| guid == 0 && r.what != ADD && (i.hwnd, i.uid) == (r.hwnd, r.uid);
@@ -218,17 +151,19 @@ index 916fe1c..3999301 100644
      match r.what {
          DELETE => at.map(|i| {
              removed(list.remove(i));
-@@ -210,7 +276,8 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
-                 return None;
-             }
-             let i = at.unwrap_or_else(|| {
--                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: pin_key(r, guid != 0), ..Default::default() });
+@@ -229,8 +295,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
+                 // Drop icons whose window is already gone, so an app that crashes and restarts
+                 // before the next 2-second sweep keeps its original pin key instead of getting `#2`.
+                 list.retain(|i| alive(i.hwnd));
+-                let key = unique_pin_key(list, pin_key(r, guid != 0));
+-                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: key, ..Default::default() });
 +                let exe = owner_exe(r.hwnd);
-+                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: pin_key(r, guid != 0, &exe), exe, ..Default::default() });
++                let key = unique_pin_key(list, pin_key(r, guid != 0, &exe));
++                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: key, exe, ..Default::default() });
                  list.len() - 1
              });
              let before = list[i].clone();
-@@ -219,6 +286,12 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
+@@ -239,6 +306,12 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
              // Keep the one we know, or the icon is taken for dead and removed.
              if r.hwnd != 0 {
                  (o.hwnd, o.uid) = (r.hwnd, r.uid);
@@ -241,18 +176,18 @@ index 916fe1c..3999301 100644
              }
              if r.flags & NIF_MESSAGE.0 != 0 {
                  o.callback = r.callback;
-@@ -252,6 +325,24 @@ fn adopt(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
-     r.hwnd != 0 && r.flags & all == all && apply(list, &Request { what: ADD, ..r.clone() }, image, drop) == Some(true)
+@@ -307,6 +380,24 @@ fn adopt(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
+     r.hwnd != 0 && r.flags & all == all && apply(list, &Request { what: ADD, ..r.clone() }, image, alive, drop) == Some(true)
  }
  
 +/// A change or a version for an icon that Explorer knows and we missed, which does not say all there is to know. It is taken
 +/// in all the same, so it can be seen and pinned; its program is asked to add it properly, and until then a click asks again.
-+fn adopt_partly(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>) -> bool {
++fn adopt_partly(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>, alive: impl Fn(isize) -> bool) -> bool {
 +    if !matches!(r.what, MODIFY | SETVERSION) || (r.hwnd == 0 && r.named() == 0) {
 +        return false;
 +    }
 +    let add = if r.what == SETVERSION { Request { what: ADD, flags: r.flags & NIF_GUID.0, ..r.clone() } } else { Request { what: ADD, ..r.clone() } };
-+    if apply(list, &add, image, drop) != Some(true) {
++    if apply(list, &add, image, alive, drop) != Some(true) {
 +        return false;
 +    }
 +    if r.what == SETVERSION {
@@ -266,7 +201,7 @@ index 916fe1c..3999301 100644
  /// On TaskbarCreated some programs (e.g. Proton VPN) delete their icon before adding it
  /// again. The delete can come to us and the add go to Explorer's new window.
  #[derive(Default)]
-@@ -367,7 +458,12 @@ fn put_progress(all: &mut HashMap<isize, Progress>, window: isize, m: u32, l: is
+@@ -430,7 +521,12 @@ fn put_progress(all: &mut HashMap<isize, Progress>, window: isize, m: u32, l: is
  }
  
  struct Host {
@@ -279,16 +214,18 @@ index 916fe1c..3999301 100644
      badges: Badges,
      progress: HashMap<isize, Progress>,
      post: Post<Event>,
-@@ -376,9 +472,302 @@ struct Host {
-     /// How many of `CALLS` are over.
+@@ -442,6 +538,10 @@ struct Host {
      calls: usize,
  }
-+impl Host {
+ impl Host {
 +    /// All icons there are to show: our own, and those only Explorer's bridges know.
 +    fn all(&self) -> Vec<Icon> {
 +        merge_icons(&self.icons, &self.uia)
 +    }
-+}
+     /// The windows to be asked for their icon once more.
+     fn missing(&mut self) -> Vec<isize> {
+         let explorer = explorer().map_or(0, crate::wins::pid);
+@@ -451,6 +551,293 @@ impl Host {
  thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
  static WINDOW: AtomicIsize = AtomicIsize::new(0);
  
@@ -582,7 +519,7 @@ index 916fe1c..3999301 100644
  fn explorer() -> Option<HWND> {
      crate::taskbar::explorer_bars().into_iter().next()
  }
-@@ -623,7 +1012,6 @@ fn badges(change: impl FnOnce(&mut Badges) -> bool) {
+@@ -699,7 +1086,6 @@ fn badges(change: impl FnOnce(&mut Badges) -> bool) {
  }
  /// "Show badges on taskbar apps" in the settings of Windows.
  pub(crate) fn badges_wanted() -> bool {
@@ -590,7 +527,7 @@ index 916fe1c..3999301 100644
      crate::util::reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarBadges") != Some(0)
  }
  
-@@ -633,6 +1021,10 @@ const CALL: usize = 2;
+@@ -709,6 +1095,10 @@ const CALL: usize = 2;
  const CALLS: [u32; 3] = [3, 12, 40];
  /// Somebody looks at the icons, and one may be missing.
  const LOOK: usize = 3;
@@ -599,18 +536,40 @@ index 916fe1c..3999301 100644
 +const REFRESH_MSG: u32 = WM_APP + 1;
 +const SYNC_MSG: u32 = WM_APP + 2;
  
- /// Windows of other programs that may have an icon. Many keep it in a window that only takes messages, which no broadcast
- /// reaches. Explorer has none that we would miss.
-@@ -682,25 +1074,37 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+ /// Windows that may have an icon. Many programs keep it in one that only takes messages, which no broadcast reaches.
+ fn owners() -> Vec<isize> {
+@@ -756,43 +1146,53 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                 let mut fallback = None;
                  HOST.with_borrow_mut(|host| {
                      let Some(host) = host else { return };
+-                    let Host { icons, post, restart, retired, asked, .. } = host;
++                    let Host { icons, uia, post, restart, retired, asked, .. } = host;
                      let image = |i| image::from_hicon(HICON(i as _));
--                    match apply(&mut host.icons, &r, image, |i| host.restart.remember(&i, window_pid)) {
-+                    let changed = match apply(&mut host.icons, &r, image, |i| host.restart.remember(&i, window_pid)) {
-                         Some(changed) => {
+                     let result = apply(&mut *icons, &r, image, crate::wins::exists, |i| {
+                         remember_icon(retired, &i);
+                         restart.remember(&i, window_pid);
+                     });
+-                    match result {
++                    let mut changed = match result {
+                         Some(mut changed) => {
                              ok = LRESULT(1);
+                             if r.what <= MODIFY {
+-                                let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
+-                                let key = pin_key(&r, by_guid);
+-                                if let Some(icon) = icons.iter_mut().find(|i| i.pin_key == key) {
++                                let found = icons.iter_mut().find(|i| i.matches(r.named(), r.hwnd, r.uid) || (r.named() == 0 && (i.hwnd, i.uid) == (r.hwnd, r.uid)));
++                                if let Some(icon) = found {
+                                     if reuse_icon(retired, icon) {
+                                         changed = true;
+                                     }
+                                     if icon.image.is_none() && r.flags & NIF_ICON.0 != 0 && r.hicon == 0 {
+-                                        fallback = Some((key, icon.hwnd));
++                                        fallback = Some((icon.pin_key.clone(), icon.hwnd));
+                                     }
+                                 }
+                             }
 -                            if changed {
--                                events.push((host.post.clone(), Event::Icons(host.icons.clone())));
+-                                events.push((post.clone(), Event::Icons(icons.clone())));
 -                            }
 +                            changed
                          }
@@ -618,40 +577,48 @@ index 916fe1c..3999301 100644
 -                        // may add it in the proper way, with all we cannot learn from a change.
 -                        None if r.what == MODIFY && through.0 != 0 => {
 -                            ok = LRESULT(0);
--                            if adopt(&mut host.icons, &r, image) {
--                                events.push((host.post.clone(), Event::Icons(host.icons.clone())));
+-                            if adopt(&mut *icons, &r, image, crate::wins::exists) {
+-                                events.push((post.clone(), Event::Icons(icons.clone())));
 -                            }
 +                        // may add it in the proper way, with all we cannot learn from a change. Until then what it said is shown.
 +                        None if matches!(r.what, MODIFY | SETVERSION) && through.0 != 0 => {
 +                            // A version is no change: what Explorer said stands.
 +                            ok = if r.what == MODIFY { LRESULT(0) } else { through };
-                             if host.asked.again(r.hwnd) {
+                             if asked.again(r.hwnd) {
                                  ask.push(r.hwnd);
                              }
-+                            adopt(&mut host.icons, &r, image) || adopt_partly(&mut host.icons, &r, image)
-+                        }
++                            adopt(&mut *icons, &r, image, crate::wins::exists) || adopt_partly(&mut *icons, &r, image, crate::wins::exists)
+                         }
+-                        None => {}
 +                        None => false,
 +                    };
 +                    // Without a picture of its own, one is read from its window's class. Only that: asking the window itself
 +                    // would wait for its program, which waits for us right now.
-+                    let mut pictured = false;
 +                    if r.what != DELETE && r.flags & NIF_ICON.0 == 0 {
 +                        let this = |i: &&mut Icon| i.matches(r.named(), r.hwnd, r.uid) || (r.named() == 0 && (i.hwnd, i.uid) == (r.hwnd, r.uid));
-+                        if let Some(o) = host.icons.iter_mut().find(this).filter(|o| o.image.is_none() && o.hwnd != 0) {
++                        if let Some(o) = icons.iter_mut().find(this).filter(|o| o.image.is_none() && o.hwnd != 0) {
 +                            if let Some(p) = window_class_icon(hwnd(o.hwnd)) {
 +                                o.image = Some(p.into());
-+                                pictured = true;
++                                changed = true;
 +                            }
-                         }
--                        None => {}
++                        }
 +                    }
-+                    if changed || pictured {
-+                        events.push((host.post.clone(), Event::Icons(host.all())));
++                    if changed {
++                        events.push((post.clone(), Event::Icons(merge_icons(icons, uia))));
                      }
-                     if r.what <= MODIFY && r.flags & NIF_INFO.0 != 0 && !r.info.is_empty() {
-                         let icon = host.icons.iter().find(|i| i.matches(r.named(), r.hwnd, r.uid)).cloned();
-@@ -734,6 +1138,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
-                 call(HOST.with_borrow_mut(|host| host.as_mut().map(|host| host.asked.missing(windows, &host.icons, window_pid))).unwrap_or_default());
+                     if r.has_balloon() {
+                         let icon = icons.iter().find(|i| i.matches(r.named(), r.hwnd, r.uid)).cloned();
+@@ -808,7 +1208,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                             let host = host.as_mut()?;
+                             let icon = host.icons.iter_mut().find(|i| i.pin_key == key && i.image.is_none())?;
+                             icon.image = Some(p.into());
+-                            Some((host.post.clone(), host.icons.clone()))
++                            Some((host.post.clone(), host.all()))
+                         });
+                         if let Some((p, icons)) = found {
+                             p(Event::Icons(icons));
+@@ -838,6 +1238,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                 call(HOST.with_borrow_mut(|host| host.as_mut().map(Host::missing)).unwrap_or_default());
                  LRESULT(0)
              }
 +            WM_TIMER if w.0 == SETTLE => {
@@ -663,7 +630,7 @@ index 916fe1c..3999301 100644
              WM_TIMER => {
                  let bar = explorer().map_or(0, id);
                  // A new Explorer has a new list.
-@@ -756,7 +1166,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+@@ -860,7 +1266,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                  let dead = HOST.with_borrow_mut(|host| {
                      let host = host.as_mut()?;
                      let n = host.icons.len();
@@ -673,28 +640,27 @@ index 916fe1c..3999301 100644
                      if bar != host.restart.bar {
                          host.asked = Asked::default();
                      }
-@@ -765,7 +1176,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
-                         let more = host.asked.missing(owners(), &host.icons, window_pid);
-                         ask.extend(more.into_iter().filter(|w| !ask.contains(w)).collect::<Vec<_>>());
+@@ -871,7 +1278,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                         let more = host.missing();
+                         ask = smooth_core::tray_refresh::after_raise(std::mem::take(&mut ask), more, host.icons.iter().map(|i| i.hwnd), std::process::id(), window_pid(bar), window_pid);
                      }
 -                    (n != host.icons.len()).then(|| (host.post.clone(), host.icons.clone()))
 +                    (n != host.icons.len()).then(|| (host.post.clone(), host.all()))
                  });
                  if let Some((p, i)) = dead {
                      p(Event::Icons(i));
-@@ -773,6 +1184,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
-                 call(ask);
+@@ -883,6 +1290,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                 }
                  LRESULT(0)
              }
 +            REFRESH_MSG => {
 +                // Asked for by hand: in front again, every program without an icon is asked once more however often it
 +                // was asked before, and the bridges are read again.
 +                let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-+                let windows = owners();
 +                let ask = HOST.with_borrow_mut(|host| {
 +                    let host = host.as_mut()?;
 +                    host.asked = Asked::default();
-+                    Some(host.asked.missing(windows, &host.icons, window_pid))
++                    Some(host.missing())
 +                });
 +                call(ask.unwrap_or_default());
 +                sync_uia(true);
@@ -707,7 +673,7 @@ index 916fe1c..3999301 100644
              WM_CLOSE => {
                  let _ = DestroyWindow(h);
                  LRESULT(0)
-@@ -790,19 +1219,37 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+@@ -900,19 +1324,34 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
      }
  }
  
@@ -730,19 +696,15 @@ index 916fe1c..3999301 100644
 +        };
          let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
          RegisterClassW(&wc);
--        HOST.set(Some(Host { icons: vec![], badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), calls: 0 }));
--        let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
--        // Programs look for the notification area inside.
--        let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
+-        HOST.set(Some(Host { icons: vec![], badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), retired: vec![], calls: 0 }));
 +        let notify_wc = WNDCLASSW { lpfnWndProc: Some(default_proc), hInstance: hi.into(), lpszClassName: w!("TrayNotifyWnd"), ..Default::default() };
 +        RegisterClassW(&notify_wc);
 +        let pager_wc = WNDCLASSW { lpfnWndProc: Some(default_proc), hInstance: hi.into(), lpszClassName: w!("SysPager"), ..Default::default() };
 +        RegisterClassW(&pager_wc);
-+        HOST.set(Some(Host { icons: vec![], uia: vec![], last_uia: None, badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), calls: 0 }));
-+        let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else {
-+            CoUninitialize();
-+            return;
-+        };
++        HOST.set(Some(Host { icons: vec![], uia: vec![], last_uia: None, badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), retired: vec![], calls: 0 }));
+         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
+-        // Programs look for the notification area inside.
+-        let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
 +        // Programs look for the notification area inside (`Shell_TrayWnd` -> `TrayNotifyWnd` -> `SysPager`).
 +        if let Ok(notify) = CreateWindowExW(Default::default(), w!("TrayNotifyWnd"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None) {
 +            let _ = CreateWindowExW(Default::default(), w!("SysPager"), None, WS_CHILD, 0, 0, 0, 0, Some(notify), None, Some(hi.into()), None);
@@ -750,15 +712,15 @@ index 916fe1c..3999301 100644
          // Programs running as administrator are allowed to talk to us, and so are the ones below. If it is us who run as
          // administrator, the one below is Explorer, with what it tells its own taskbar.
          let open = |h| {
-@@ -836,6 +1283,7 @@ pub fn start(post: Post<Event>) {
-         // And for their badges. Some set them again when they hear of a new button, others wait until theirs changes.
-         let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarButtonCreated")), WPARAM(0), LPARAM(0));
+@@ -948,6 +1387,7 @@ pub fn start(post: Post<Event>) {
+         // What is maximised may have asked Explorer already.
+         crate::taskbar::look_again();
          SetTimer(Some(h), CALL, CALLS[0] * 1000, None);
 +        SetTimer(Some(h), SETTLE, 800, None);
          let mut m = MSG::default();
          while GetMessageW(&mut m, None, 0, 0).as_bool() {
              DispatchMessageW(&m);
-@@ -846,9 +1294,27 @@ pub fn start(post: Post<Event>) {
+@@ -958,9 +1398,27 @@ pub fn start(post: Post<Event>) {
          }
          let _ = UnregisterClassW(&class, Some(hi.into()));
          WINDOW.store(0, Relaxed);
@@ -786,7 +748,7 @@ index 916fe1c..3999301 100644
  /// Ask the programs without an icon once more, as long as they were not asked too often already.
  pub fn ask_again() {
      let h = WINDOW.load(Relaxed);
-@@ -951,10 +1417,44 @@ impl Hover {
+@@ -1063,10 +1521,44 @@ impl Hover {
  }
  
  /// Tell the icon's owner it was clicked at a point on screen. `place`: where the icon itself is.
@@ -833,7 +795,7 @@ index 916fe1c..3999301 100644
          }
          *CLICKED.lock().unwrap() = Some(Located::new(i, place));
          let _ = AllowSetForegroundWindow(owner_pid(i));
-@@ -984,6 +1484,7 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
+@@ -1096,6 +1588,7 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
                  send(WM_MBUTTONUP);
              }
          }
@@ -841,7 +803,16 @@ index 916fe1c..3999301 100644
      }
  }
  pub fn window_pid(w: isize) -> u32 {
-@@ -1239,7 +1740,61 @@ mod tests {
+@@ -1354,7 +1847,7 @@ mod tests {
+             let Some(mut changed) = apply(l, r, image, |_| true, |i| remember_icon(retired, &i)) else {
+                 return;
+             };
+-            let key = pin_key(r, r.flags & NIF_GUID.0 != 0 && r.guid != 0);
++            let key = pin_key(r, r.flags & NIF_GUID.0 != 0 && r.guid != 0, "");
+             if let Some(icon) = l.iter_mut().find(|i| i.pin_key == key) {
+                 if reuse_icon(retired, icon) {
+                     changed = true;
+@@ -1461,7 +1954,61 @@ mod tests {
      fn rubbish_is_refused() {
          assert_eq!(parse(&[]), None);
          assert_eq!(parse(&[1; 40]), None);
@@ -854,24 +825,24 @@ index 916fe1c..3999301 100644
 +    fn pre_existing_icon_is_adopted_on_modify_when_explorer_knows_it() {
 +        let mut l = vec![];
 +        // Explorer knows it, but the change says neither how to tell its program about clicks nor what it looks like.
-+        assert!(adopt_partly(&mut l, &parse(&wire(MODIFY, 9, NIF_TIP.0, "NVIDIA")).unwrap(), |_| None));
++        assert!(adopt_partly(&mut l, &parse(&wire(MODIFY, 9, NIF_TIP.0, "NVIDIA")).unwrap(), |_| None, |_| true));
 +        assert_eq!((l.len(), l[0].tip.as_str(), l[0].callback, l[0].has_callback()), (1, "NVIDIA", 0, false));
 +        // A later NIM_ADD after TaskbarCreated fills in callback without creating a duplicate.
-+        assert_eq!(apply(&mut l, &parse(&wire(ADD, 9, NIF_MESSAGE.0 | NIF_TIP.0, "NVIDIA")).unwrap(), |_| None, drop), Some(true));
++        assert_eq!(apply(&mut l, &parse(&wire(ADD, 9, NIF_MESSAGE.0 | NIF_TIP.0, "NVIDIA")).unwrap(), |_| None, |_| true, drop), Some(true));
 +        assert_eq!((l.len(), l[0].callback), (1, 1234));
 +        // SETVERSION on an Explorer-known icon also adopts it.
 +        let mut version = wire(SETVERSION, 11, 0, "");
 +        version[8 + 800] = 4;
-+        assert!(adopt_partly(&mut l, &parse(&version).unwrap(), |_| None));
++        assert!(adopt_partly(&mut l, &parse(&version).unwrap(), |_| None, |_| true));
 +        assert_eq!((l.len(), l[1].uid, l[1].version), (2, 11, 4));
 +        // Only changes are taken in, and only for an icon that can be named.
-+        assert!(!adopt_partly(&mut l, &parse(&wire(DELETE, 12, 0, "")).unwrap(), |_| None));
++        assert!(!adopt_partly(&mut l, &parse(&wire(DELETE, 12, 0, "")).unwrap(), |_| None, |_| true));
 +        let mut nameless = parse(&wire(MODIFY, 13, NIF_TIP.0, "x")).unwrap();
 +        nameless.hwnd = 0;
-+        assert!(!adopt_partly(&mut l, &nameless, |_| None) && l.len() == 2);
++        assert!(!adopt_partly(&mut l, &nameless, |_| None, |_| true) && l.len() == 2);
 +        // Taken in by number, it becomes the icon named by GUID once that comes.
 +        let named = Request { flags: NIF_GUID.0 | NIF_MESSAGE.0, guid: 77, ..parse(&wire(ADD, 11, 0, "")).unwrap() };
-+        assert_eq!(apply(&mut l, &named, |_| None, drop), Some(true));
++        assert_eq!(apply(&mut l, &named, |_| None, |_| true, drop), Some(true));
 +        assert_eq!((l.len(), l[1].guid, l[1].callback), (2, 77, 1234));
 +    }
 +    #[test]
@@ -905,10 +876,10 @@ index 916fe1c..3999301 100644
      #[test]
      fn only_the_hidden_taskbar_is_no_bar_that_waits() {
 diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
-index 771859b..dbc16d0 100644
+index b5371e8..acfde44 100644
 --- a/crates/shell/src/acts.rs
 +++ b/crates/shell/src/acts.rs
-@@ -639,6 +639,7 @@ impl App {
+@@ -658,6 +658,7 @@ impl App {
                  self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
              }
              Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
@@ -916,7 +887,7 @@ index 771859b..dbc16d0 100644
  
              Act::Wallpaper(p) => {
                  let (x, y) = self.screen(at.monitor).map_or((0, 0), |s| (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2));
-@@ -853,7 +854,7 @@ impl App {
+@@ -871,7 +872,7 @@ impl App {
          self.close(false);
          self.starts(id);
          let (x, y) = self.pointer();
@@ -925,7 +896,7 @@ index 771859b..dbc16d0 100644
          self.unanswered = Some((id.into(), front));
          self.later(Tick::Answer, 1000);
      }
-@@ -939,9 +940,29 @@ impl App {
+@@ -957,9 +958,29 @@ impl App {
                  point = (r.x, r.y);
              }
              let (x, y, place) = screen.on_desktop(point, at.from);
@@ -957,10 +928,10 @@ index 771859b..dbc16d0 100644
              tray::click(&t, c, x, y, place);
          }
 diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
-index e4a0142..7de54c4 100644
+index 47b98d2..f9614d9 100644
 --- a/crates/shell/src/app.rs
 +++ b/crates/shell/src/app.rs
-@@ -138,6 +138,8 @@ pub enum Tick {
+@@ -180,6 +180,8 @@ pub enum Tick {
      TrayClick,
      /// Give a tray app time to take focus or finish exiting.
      TrayMenu,
@@ -969,7 +940,7 @@ index e4a0142..7de54c4 100644
      /// The Start menu of Windows is there although the key is ours.
      Start,
      /// Has a program done something about the click on its message?
-@@ -1161,6 +1163,11 @@ impl App {
+@@ -1272,6 +1274,11 @@ impl App {
                  }
              }
              Tick::TrayMenu => self.tray_foreground(true),
@@ -981,10 +952,10 @@ index e4a0142..7de54c4 100644
              Tick::Start => self.replace_start(),
              Tick::Answer => {
                  if let Some((id, _)) = self.unanswered.take().filter(|u| u.1 == wins::foreground()) {
-@@ -1308,6 +1315,10 @@ impl App {
-                         s.forget_strip();
+@@ -1443,6 +1450,10 @@ impl App {
                      }
                      self.reserve();
+                     self.after(Tick::Windows, 40);
 +                    // The new Explorer has its own bridges, and programs may have sent their icons to it meanwhile.
 +                    if !self.run.trial && self.st.cfg.general.replace_taskbar {
 +                        self.later(Tick::TrayRefresh, 600);
@@ -992,7 +963,7 @@ index e4a0142..7de54c4 100644
                  }
                  self.after(Tick::Cover, 1500);
              }
-@@ -1533,7 +1544,8 @@ impl App {
+@@ -1700,7 +1711,8 @@ impl App {
              self.dirty |= topic::APPS;
          }
          // The time goes to the browser, not to a profile that may be gone tomorrow.
@@ -1002,7 +973,7 @@ index e4a0142..7de54c4 100644
      }
  
      fn track(&mut self, t: Option<media::Track>) {
-@@ -2380,24 +2392,32 @@ impl App {
+@@ -2572,24 +2584,32 @@ impl App {
                  st.profiles.contains_key(&w.aumid)
              };
              let id = own.unwrap_or_else(|| {
@@ -1037,10 +1008,10 @@ index e4a0142..7de54c4 100644
              }
          }
 +        st.names.retain(|k, _| !k.starts_with(WINDOW_ID) || owner.values().any(|o| o == k));
-         let list: Vec<wins::Win> = all.into_iter().filter(|(w, aside)| smooth_core::tasks::shown(&owner[&w.hwnd], *aside, &st.cfg.bar.always_show)).map(|w| w.0).collect();
-         // From here on the others do not exist.
-         owner.retain(|h, _| list.iter().any(|w| w.hwnd == *h));
-@@ -2776,6 +2796,8 @@ impl App {
+         let list: Vec<wins::Win> = all
+             .into_iter()
+             .filter(|(w, aside)| smooth_core::tasks::shown(&owner[&w.hwnd], *aside, &st.cfg.bar.always_show))
+@@ -2995,6 +3015,8 @@ impl App {
          }
          if matches!(w, What::Quick(Quick::Main | Quick::Tray) | What::Widget(Island::Tray)) {
              tray::ask_again();
@@ -1049,7 +1020,7 @@ index e4a0142..7de54c4 100644
          }
          match w {
              What::Start => {
-@@ -3761,6 +3783,21 @@ fn in_sight<'a>(wins: &'a [wins::Win], behind: &'a [isize]) -> impl Iterator<Ite
+@@ -4036,6 +4058,21 @@ fn in_sight<'a>(wins: &'a [wins::Win], behind: &'a [isize]) -> impl Iterator<Ite
      wins.iter().filter(|w| !w.minimized && !behind.contains(&w.hwnd) && !wins::elsewhere(w.hwnd))
  }
  
@@ -1071,9 +1042,9 @@ index e4a0142..7de54c4 100644
  fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
      (listening && playing).then_some(incoming)
  }
-@@ -3769,6 +3806,14 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
- mod tests {
-     use super::*;
+@@ -4177,6 +4214,14 @@ mod tests {
+         assert!(progress_moves(true, 0.0, 60.0));
+     }
  
 +    #[test]
 +    fn protected_windows_keep_distinct_window_ids() {
@@ -1102,10 +1073,10 @@ index 275e02e..332554b 100644
      // An icon chosen by the user.
      if key.contains(":\\") && ["png", "jpg", "jpeg", "ico", "webp", "bmp"].contains(&ext.as_str()) {
 diff --git a/crates/shell/src/input.rs b/crates/shell/src/input.rs
-index 8cf3f29..2a40fe8 100644
+index 02fab31..c3e94bf 100644
 --- a/crates/shell/src/input.rs
 +++ b/crates/shell/src/input.rs
-@@ -333,7 +333,7 @@ impl App {
+@@ -334,7 +334,7 @@ impl App {
      }
      /// Icons have come or gone: the one on the pointer may be among them, and a panel without any has nothing to show.
      pub fn check_tray(&mut self) {
@@ -1115,10 +1086,10 @@ index 8cf3f29..2a40fe8 100644
              self.let_go();
          }
 diff --git a/crates/shell/src/layout.rs b/crates/shell/src/layout.rs
-index ab4c66f..3f0a312 100644
+index 4ef726f..c8ddd89 100644
 --- a/crates/shell/src/layout.rs
 +++ b/crates/shell/src/layout.rs
-@@ -361,8 +361,10 @@ mod tests {
+@@ -373,8 +373,10 @@ mod tests {
          st.tray.push(icon);
          let shown = islands(&st, &sh, &mut ctx, None);
          assert!(shown.iter().any(|(i, r)| *i == Island::Tray && r.w > 0.0));
@@ -1131,10 +1102,10 @@ index ab4c66f..3f0a312 100644
          assert_eq!(islands(&st, &sh, &mut ctx, None), shown);
          // A program can give the same number to all of its icons, one window each: one pin shows them all.
 diff --git a/crates/shell/src/overlay.rs b/crates/shell/src/overlay.rs
-index c4e9e15..af42c64 100644
+index bb24ba1..ff56621 100644
 --- a/crates/shell/src/overlay.rs
 +++ b/crates/shell/src/overlay.rs
-@@ -1118,7 +1118,7 @@ impl Overlay {
+@@ -1135,7 +1135,7 @@ impl Overlay {
          if !all.inset(-12.0, -12.0).contains(x, y) {
              return if pinned { TrayDrop::Out } else { TrayDrop::Keep };
          }
@@ -1144,10 +1115,10 @@ index c4e9e15..af42c64 100644
          if others.is_empty() {
              return if pinned { TrayDrop::Keep } else { TrayDrop::Pin(None) };
 diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
-index 3bfa57a..ccda5e4 100644
+index e08e3f7..5a9b722 100644
 --- a/crates/shell/src/state.rs
 +++ b/crates/shell/src/state.rs
-@@ -371,6 +371,7 @@ pub enum Act {
+@@ -374,6 +374,7 @@ pub enum Act {
      Plan(u128),
      Tray(usize),
      TrayMenu(usize),
@@ -1155,7 +1126,7 @@ index 3bfa57a..ccda5e4 100644
      Wallpaper(String),
      ScreenDay(i64),
      RunDialog,
-@@ -1234,7 +1235,7 @@ impl State {
+@@ -1252,7 +1253,7 @@ impl State {
          if let Some(d) = self.tray_drag.as_ref().filter(|d| d.to != TrayDrop::Keep) {
              d.pins(bar.to_mut());
          }
@@ -1164,7 +1135,7 @@ index 3bfa57a..ccda5e4 100644
          bar.tray_pins.iter().flat_map(of).collect()
      }
      /// The names of the graphics cards. Two of the same model cannot be told apart.
-@@ -1244,10 +1245,11 @@ impl State {
+@@ -1262,10 +1263,11 @@ impl State {
          all.dedup();
          all
      }
@@ -1179,7 +1150,7 @@ index 3bfa57a..ccda5e4 100644
          if let Some(TrayDrag { key, to: TrayDrop::Among(there), .. }) = &self.tray_drag {
              let at = |k: &String| all.iter().position(|i| self.tray[*i].pin_key == *k);
 diff --git a/crates/shell/src/views/menu.rs b/crates/shell/src/views/menu.rs
-index 957e5c0..fea6c8c 100644
+index 0b5aa37..da36216 100644
 --- a/crates/shell/src/views/menu.rs
 +++ b/crates/shell/src/views/menu.rs
 @@ -54,10 +54,13 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
@@ -1256,9 +1227,9 @@ index 957e5c0..fea6c8c 100644
 +                }
                  // Explorer is also the desktop.
                  if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
-                     v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
+                     v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone(), None)));
 diff --git a/crates/shell/src/views/mod.rs b/crates/shell/src/views/mod.rs
-index 9bf5a62..36fbc8e 100644
+index ad17140..e816c38 100644
 --- a/crates/shell/src/views/mod.rs
 +++ b/crates/shell/src/views/mod.rs
 @@ -194,6 +194,8 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
@@ -1271,7 +1242,7 @@ index 9bf5a62..36fbc8e 100644
      };
      Key { shell, content }
 diff --git a/crates/shell/src/views/quick.rs b/crates/shell/src/views/quick.rs
-index 6c43ee5..633d10c 100644
+index 1629089..bcabf8a 100644
 --- a/crates/shell/src/views/quick.rs
 +++ b/crates/shell/src/views/quick.rs
 @@ -27,16 +27,38 @@ fn tray(st: &State) -> Vec<usize> {
@@ -1373,7 +1344,7 @@ index 6c43ee5..633d10c 100644
  }
  
  pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
-@@ -487,6 +539,11 @@ fn main(ui: &mut Ui, mut a: Rect) {
+@@ -497,6 +549,11 @@ fn main(ui: &mut Ui, mut a: Rect) {
      toggle.role = Role::Toggle(st.mixer);
      toggle.tip = Some(label.into());
  
@@ -1385,7 +1356,7 @@ index 6c43ee5..633d10c 100644
      // Use the tile area so the volume control and the tray stay under the pointer.
      let all = small_height(st);
      let mut area = a.cut_top(all.min((a.h - drives_height(st) - foot_height(st)).max(SMALL.1)));
-@@ -507,14 +564,16 @@ fn main(ui: &mut Ui, mut a: Rect) {
+@@ -517,14 +574,16 @@ fn main(ui: &mut Ui, mut a: Rect) {
      }
      let icons = tray(st);
      if !icons.is_empty() {
@@ -1409,7 +1380,7 @@ index 6c43ee5..633d10c 100644
      let mut foot = a.cut_top(36.0);
      ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
      ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
-@@ -723,7 +782,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
+@@ -734,7 +793,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
                      ui.icon_button(row.cut_right(28.0).center(28.0, 28.0), g::HIDE, tr("Hide this icon"), toggle_hidden(key)).tip = Some(tr("Hide this icon").into());
                      row.cut_right(6.0);
                  }
@@ -1418,7 +1389,7 @@ index 6c43ee5..633d10c 100644
                  row.cut_left(10.0);
                  ui.text(&label, row, 13.0, 500, if hidden { c.dim } else { c.text });
              }
-@@ -824,6 +883,14 @@ pub fn body(ui: &mut Ui, q: Quick) {
+@@ -835,6 +894,14 @@ pub fn body(ui: &mut Ui, q: Quick) {
              }
          }
          Quick::Main if st.mixer => sessions(ui, a),
@@ -1433,7 +1404,7 @@ index 6c43ee5..633d10c 100644
          Quick::Main => small_tiles(ui, a),
      }
  }
-@@ -944,6 +1011,34 @@ mod tests {
+@@ -956,6 +1023,34 @@ mod tests {
          assert_eq!(session_height(&st), 560.0);
      }
      #[test]

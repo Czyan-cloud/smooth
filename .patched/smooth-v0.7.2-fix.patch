@@ -1,0 +1,1441 @@
+diff --git a/crates/platform/src/tray.rs b/crates/platform/src/tray.rs
+index 21ddc93..fee4469 100644
+--- a/crates/platform/src/tray.rs
++++ b/crates/platform/src/tray.rs
+@@ -1,7 +1,7 @@
+ //! Notification-area icons. Programs send them to whatever window is called `Shell_TrayWnd`;
+ //! this one stands in front of Explorer's, keeps a copy, and passes every message on.
+ use crate::image::{self, Pixels};
+-use crate::util::{hwnd, id, text};
++use crate::util::{hwnd, id, reg_bytes, reg_keys, reg_text, take, text};
+ use crate::Post;
+ use smooth_core::config::tray_key;
+ use std::cell::{Cell, RefCell};
+@@ -9,10 +9,19 @@ use std::collections::{HashMap, HashSet};
+ use std::ffi::c_void;
+ use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex, OnceLock};
++use std::time::{Duration, Instant};
+ use windows::core::*;
+ use windows::Win32::Foundation::*;
++use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, SAFEARRAY};
+ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
++use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData};
++use windows::Win32::System::Registry::HKEY_CURRENT_USER;
++use windows::Win32::System::Threading::GetCurrentProcessId;
++use windows::Win32::System::Variant::VARIANT;
++use windows::Win32::UI::Accessibility::{
++    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationElement3, IUIAutomationInvokePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_InvokePatternId,
++};
+ use windows::Win32::UI::Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE};
+ use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+ use windows::Win32::UI::Shell::*;
+@@ -25,11 +34,17 @@ pub struct Icon {
+     guid: u128,
+     /// Window handles, list positions and tooltips can all change during a session.
+     pub pin_key: String,
++    /// Executable path of the icon's owner process when readable; used for fallback icons/labels.
++    pub exe: String,
+     pub tip: String,
+     pub image: Option<std::sync::Arc<Pixels>>,
+     pub hidden: bool,
+     callback: u32,
+     version: u32,
++    /// Non-zero when supplemented from Windows 11 Explorer's XAML tray bridge (for elevated or
++    /// `TaskbarCreated`-ignoring apps that started before Smooth).
++    uia_bridge: isize,
++    uia_rid: Vec<i32>,
+ }
+ 
+ impl Icon {
+@@ -44,6 +59,18 @@ impl Icon {
+         self.guid >> 32 == TAIL && matches!(self.guid as u32, 0x7820_AE73..=0x7820_AE76 | 0x7820_AE82)
+     }
+ 
++    /// Whether it belongs in the lists the user sees: also when Windows was told to hide it, or its picture
++    /// has not come yet. Dropping those makes the list look incomplete and such icons impossible to pin.
++    pub fn listed(&self) -> bool {
++        !self.of_windows()
++    }
++
++    /// Whether Smooth can directly invoke this tray icon (either via a captured Win32 callback
++    /// message or via Explorer's UIA bridge).
++    pub fn has_callback(&self) -> bool {
++        self.callback != 0 || self.uia_bridge != 0
++    }
++
+     fn matches(&self, guid: u128, hwnd: isize, uid: u32) -> bool {
+         if guid != 0 {
+             self.guid == guid
+@@ -53,18 +80,47 @@ impl Icon {
+     }
+ }
+ 
+-fn pin_key(r: &Request, by_guid: bool) -> String {
++fn owner_exe(hwnd_val: isize) -> String {
++    if hwnd_val == 0 {
++        return String::new();
++    }
++    crate::util::process_path(crate::wins::pid(hwnd(hwnd_val))).unwrap_or_default()
++}
++
++/// Non-blocking class icon lookup safe to call inside `WM_COPYDATA` (unlike `wins::icon`, which
++/// sends `WM_GETICON` and would stall while the sender is blocked inside `Shell_NotifyIconW`).
++fn window_class_icon(h: HWND) -> Option<Pixels> {
++    unsafe {
++        let raw = match GetClassLongPtrW(h, GCLP_HICONSM) {
++            0 => GetClassLongPtrW(h, GCLP_HICON),
++            raw => raw,
++        };
++        if raw == 0 {
++            return None;
++        }
++        let icon = CopyIcon(HICON(raw as _)).ok()?;
++        let p = image::from_hicon(icon);
++        let _ = DestroyIcon(icon);
++        p.map(image::trim)
++    }
++}
++
++fn pin_key(r: &Request, by_guid: bool, exe: &str) -> String {
+     if by_guid {
+         return format!("guid:{:032x}", r.guid);
+     }
+-    let h = hwnd(r.hwnd);
+-    if let Some(path) = crate::util::process_path(crate::wins::pid(h)) {
+-        return tray_key(&format!("app:{}", crate::util::file_stem(&path).to_lowercase()), r.uid);
++    if !exe.is_empty() {
++        return tray_key(&format!("app:{}", crate::util::file_stem(exe).to_lowercase()), r.uid);
+     }
+     // A higher-integrity process may not allow a query for its executable.
+-    let mut name = [0u16; 256];
+-    let len = unsafe { GetClassNameW(h, &mut name) };
+-    tray_key(&format!("class:{}", String::from_utf16_lossy(&name[..len as usize])), r.uid)
++    if r.hwnd != 0 {
++        let mut name = [0u16; 256];
++        let len = unsafe { GetClassNameW(hwnd(r.hwnd), &mut name) };
++        if len > 0 {
++            return tray_key(&format!("class:{}", String::from_utf16_lossy(&name[..len as usize])), r.uid);
++        }
++    }
++    tray_key("uid", r.uid)
+ }
+ 
+ /// If another live icon already uses `base`, pick the lowest free slot (`<base>#2`, `<base>#3`, …)
+@@ -143,7 +199,15 @@ impl Request {
+ }
+ fn parse(b: &[u8]) -> Option<Request> {
+     let u = |at: usize| b.get(at..at + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+-    let s = |at: usize, n: usize| b.get(at..at + n * 2).map(|x| text(&x.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>())).unwrap_or_default();
++    // Older programs send a shorter `NOTIFYICONDATAW` (a tip of 64 characters): keep what there is of it.
++    let s = |at: usize, n: usize| {
++        let end = (at + n * 2).min(b.len());
++        if end < at + 2 {
++            return String::new();
++        }
++        let slice = &b[at..at + ((end - at) & !1)];
++        text(&slice.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>())
++    };
+     if u(0)? != 0x3475_3423 {
+         return None;
+     }
+@@ -211,7 +275,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
+     // A program may have an icon named by GUID and one by number, with the same number in both. Only when a change fits none
+     // of them is it for the one whose GUID was left out this time.
+     let same = |i: &Icon| guid == 0 && r.what != ADD && (i.hwnd, i.uid) == (r.hwnd, r.uid);
+-    let at = list.iter().position(|i| i.matches(guid, r.hwnd, r.uid)).or_else(|| list.iter().position(same));
++    // One taken in from a change without its GUID, which nobody can click yet, is the same icon once it comes with the GUID.
++    let taken_in = |i: &Icon| guid != 0 && r.hwnd != 0 && i.guid == 0 && i.callback == 0 && (i.hwnd, i.uid) == (r.hwnd, r.uid);
++    let at = list.iter().position(|i| i.matches(guid, r.hwnd, r.uid)).or_else(|| list.iter().position(same)).or_else(|| list.iter().position(taken_in));
+     match r.what {
+         DELETE => at.map(|i| {
+             removed(list.remove(i));
+@@ -229,8 +295,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
+                 // Drop icons whose window is already gone, so an app that crashes and restarts
+                 // before the next 2-second sweep keeps its original pin key instead of getting `#2`.
+                 list.retain(|i| alive(i.hwnd));
+-                let key = unique_pin_key(list, pin_key(r, guid != 0));
+-                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: key, ..Default::default() });
++                let exe = owner_exe(r.hwnd);
++                let key = unique_pin_key(list, pin_key(r, guid != 0, &exe));
++                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: key, exe, ..Default::default() });
+                 list.len() - 1
+             });
+             let before = list[i].clone();
+@@ -239,6 +306,12 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
+             // Keep the one we know, or the icon is taken for dead and removed.
+             if r.hwnd != 0 {
+                 (o.hwnd, o.uid) = (r.hwnd, r.uid);
++                if o.exe.is_empty() {
++                    o.exe = owner_exe(r.hwnd);
++                }
++            }
++            if guid != 0 && o.guid == 0 {
++                (o.guid, o.pin_key) = (guid, pin_key(r, true, ""));
+             }
+             if r.flags & NIF_MESSAGE.0 != 0 {
+                 o.callback = r.callback;
+@@ -307,6 +380,24 @@ fn adopt(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
+     r.hwnd != 0 && r.flags & all == all && apply(list, &Request { what: ADD, ..r.clone() }, image, alive, drop) == Some(true)
+ }
+ 
++/// A change or a version for an icon that Explorer knows and we missed, which does not say all there is to know. It is taken
++/// in all the same, so it can be seen and pinned; its program is asked to add it properly, and until then a click asks again.
++fn adopt_partly(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>, alive: impl Fn(isize) -> bool) -> bool {
++    if !matches!(r.what, MODIFY | SETVERSION) || (r.hwnd == 0 && r.named() == 0) {
++        return false;
++    }
++    let add = if r.what == SETVERSION { Request { what: ADD, flags: r.flags & NIF_GUID.0, ..r.clone() } } else { Request { what: ADD, ..r.clone() } };
++    if apply(list, &add, image, alive, drop) != Some(true) {
++        return false;
++    }
++    if r.what == SETVERSION {
++        if let Some(o) = list.iter_mut().find(|i| i.matches(r.named(), r.hwnd, r.uid)) {
++            o.version = r.version;
++        }
++    }
++    true
++}
++
+ /// On TaskbarCreated some programs (e.g. Proton VPN) delete their icon before adding it
+ /// again. The delete can come to us and the add go to Explorer's new window.
+ #[derive(Default)]
+@@ -430,7 +521,12 @@ fn put_progress(all: &mut HashMap<isize, Progress>, window: isize, m: u32, l: is
+ }
+ 
+ struct Host {
++    /// Icons intercepted directly via `Shell_TrayWnd` (`WM_COPYDATA`).
+     icons: Vec<Icon>,
++    /// Supplemental icons discovered from Windows 11 Explorer's XAML tray bridges (for pre-existing
++    /// elevated / `HWND_MESSAGE` / `TaskbarCreated`-ignoring apps).
++    uia: Vec<Icon>,
++    last_uia: Option<Instant>,
+     badges: Badges,
+     progress: HashMap<isize, Progress>,
+     post: Post<Event>,
+@@ -442,6 +538,10 @@ struct Host {
+     calls: usize,
+ }
+ impl Host {
++    /// All icons there are to show: our own, and those only Explorer's bridges know.
++    fn all(&self) -> Vec<Icon> {
++        merge_icons(&self.icons, &self.uia)
++    }
+     /// The windows to be asked for their icon once more.
+     fn missing(&mut self) -> Vec<isize> {
+         let explorer = explorer().map_or(0, crate::wins::pid);
+@@ -451,6 +551,293 @@ impl Host {
+ thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
+ static WINDOW: AtomicIsize = AtomicIsize::new(0);
+ 
++fn normalize_tip(s: &str) -> String {
++    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
++}
++
++fn tips_match(a: &str, b: &str) -> bool {
++    let (na, nb) = (normalize_tip(a), normalize_tip(b));
++    if na.is_empty() || nb.is_empty() {
++        return false;
++    }
++    if na == nb {
++        return true;
++    }
++    let min_chars = na.chars().count().min(nb.chars().count());
++    min_chars >= 8 && (na.starts_with(&nb) || nb.starts_with(&na))
++}
++
++fn merge_icons(native: &[Icon], uia: &[Icon]) -> Vec<Icon> {
++    let mut out = native.to_vec();
++    for u in uia {
++        if native.iter().any(|n| tips_match(&n.tip, &u.tip)) {
++            continue;
++        }
++        if out.iter().any(|o| o.uia_bridge != 0 && tips_match(&o.tip, &u.tip)) {
++            continue;
++        }
++        out.push(u.clone());
++    }
++    out
++}
++
++#[derive(Clone, Debug)]
++struct RegEntry {
++    key: String,
++    tip: String,
++    publisher: String,
++    exe: String,
++    has_snapshot: bool,
++}
++
++fn parse_guid(s: &str) -> Option<GUID> {
++    let s = s.strip_prefix('{')?.strip_suffix('}')?;
++    let mut parts = s.split('-');
++    let d1 = u32::from_str_radix(parts.next()?, 16).ok()?;
++    let d2 = u16::from_str_radix(parts.next()?, 16).ok()?;
++    let d3 = u16::from_str_radix(parts.next()?, 16).ok()?;
++    let p4 = parts.next()?;
++    let p5 = parts.next()?;
++    if parts.next().is_some() || p4.len() != 4 || p5.len() != 12 {
++        return None;
++    }
++    let tail = format!("{p4}{p5}");
++    let mut d4 = [0u8; 8];
++    for (i, slot) in d4.iter_mut().enumerate() {
++        *slot = u8::from_str_radix(&tail[i * 2..i * 2 + 2], 16).ok()?;
++    }
++    Some(GUID::from_values(d1, d2, d3, d4))
++}
++
++fn resolve_known_folder(path: &str) -> String {
++    if let Some((prefix, rest)) = path.split_once('\\') {
++        if let Some(guid) = parse_guid(prefix) {
++            if let Ok(p) = unsafe { SHGetKnownFolderPath(&guid, KF_FLAG_DEFAULT, None) } {
++                let base = take(p);
++                if !base.is_empty() {
++                    return format!("{}\\{rest}", base.trim_end_matches('\\'));
++                }
++            }
++        }
++    }
++    path.to_string()
++}
++
++fn read_notify_icon_settings() -> Vec<RegEntry> {
++    const ROOT: &str = r"Control Panel\NotifyIconSettings";
++    reg_keys(HKEY_CURRENT_USER, ROOT)
++        .into_iter()
++        .map(|key| {
++            let sub = format!("{ROOT}\\{key}");
++            RegEntry {
++                key,
++                tip: reg_text(HKEY_CURRENT_USER, &sub, "InitialTooltip").unwrap_or_default(),
++                publisher: reg_text(HKEY_CURRENT_USER, &sub, "Publisher").unwrap_or_default(),
++                exe: reg_text(HKEY_CURRENT_USER, &sub, "ExecutablePath").unwrap_or_default(),
++                has_snapshot: reg_bytes(HKEY_CURRENT_USER, &sub, "IconSnapshot").is_some_and(|b| !b.is_empty()),
++            }
++        })
++        .collect()
++}
++
++fn match_reg<'a>(tip: &str, entries: &'a [RegEntry]) -> Option<&'a RegEntry> {
++    let t = normalize_tip(tip);
++    if t.is_empty() {
++        return None;
++    }
++    // 1. Exact InitialTooltip match (prefer entries with an icon snapshot).
++    if let Some(e) = entries.iter().filter(|e| normalize_tip(&e.tip) == t).max_by_key(|e| e.has_snapshot) {
++        return Some(e);
++    }
++    // 2. Prefix InitialTooltip match (e.g. dynamic counters appended to the initial tooltip).
++    if let Some(e) = entries
++        .iter()
++        .filter_map(|e| {
++            let et = normalize_tip(&e.tip);
++            (!et.is_empty() && (t.starts_with(&et) || et.starts_with(&t))).then_some(((e.has_snapshot, et.len()), e))
++        })
++        .max_by_key(|(score, _)| *score)
++        .map(|(_, e)| e)
++    {
++        return Some(e);
++    }
++    // 3. Executable stem or distinctive token match (e.g. "RG-SSLVPN" in "锐捷SSLVPN").
++    if let Some(e) = entries
++        .iter()
++        .filter_map(|e| {
++            let stem = crate::util::file_stem(&e.exe).to_lowercase();
++            if stem.len() < 3 {
++                return None;
++            }
++            if t.contains(&stem) {
++                return Some(((e.has_snapshot, stem.len() + 100), e));
++            }
++            stem.split(|c: char| !c.is_alphanumeric())
++                .filter(|tok| tok.len() >= 4 && !matches!(*tok, "tray" | "host" | "client" | "helper" | "service" | "container" | "display" | "windows" | "desktop" | "application"))
++                .filter(|tok| t.contains(*tok))
++                .map(|tok| ((e.has_snapshot, tok.len()), e))
++                .max_by_key(|(score, _)| *score)
++        })
++        .max_by_key(|(score, _)| *score)
++        .map(|(_, e)| e)
++    {
++        return Some(e);
++    }
++    // 4. Publisher brand token match (e.g. "NVIDIA Corporation" -> "NVIDIA GeForce ...").
++    entries
++        .iter()
++        .filter_map(|e| {
++            let brand = e.publisher.split_whitespace().next()?.to_lowercase();
++            (brand.len() >= 4 && !matches!(brand.as_str(), "microsoft" | "windows") && t.contains(&brand)).then_some(((e.has_snapshot, brand.len()), e))
++        })
++        .max_by_key(|(score, _)| *score)
++        .map(|(_, e)| e)
++}
++
++fn explorer_bridges() -> Vec<HWND> {
++    let mut parents = crate::taskbar::explorer_bars();
++    unsafe {
++        let mut after = None;
++        while let Ok(h) = FindWindowExW(None, after, w!("TopLevelWindowForOverflowXamlIsland"), None) {
++            let mut pid = 0;
++            GetWindowThreadProcessId(h, Some(&mut pid));
++            if pid != GetCurrentProcessId() && crate::util::process_path(pid).is_some_and(|p| p.to_lowercase().ends_with("\\explorer.exe")) {
++                parents.push(h);
++            }
++            after = Some(h);
++        }
++        let mut out = vec![];
++        for p in parents {
++            if let Ok(bridge) = FindWindowExW(Some(p), None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None) {
++                if !out.contains(&bridge) {
++                    out.push(bridge);
++                }
++            }
++        }
++        out
++    }
++}
++
++unsafe fn read_rid(sa: *mut SAFEARRAY) -> Vec<i32> {
++    if sa.is_null() {
++        return vec![];
++    }
++    let mut out = vec![];
++    unsafe {
++        if let (Ok(lo), Ok(hi)) = (SafeArrayGetLBound(sa, 1), SafeArrayGetUBound(sa, 1)) {
++            if hi >= lo {
++                let mut ptr = std::ptr::null_mut();
++                if SafeArrayAccessData(sa, &mut ptr).is_ok() {
++                    out.extend_from_slice(std::slice::from_raw_parts(ptr as *const i32, (hi - lo + 1) as usize));
++                    let _ = SafeArrayUnaccessData(sa);
++                }
++            }
++        }
++        let _ = SafeArrayDestroy(sa);
++    }
++    out
++}
++
++fn collect_explorer_uia() -> Vec<Icon> {
++    let bridges = explorer_bridges();
++    if bridges.is_empty() {
++        return vec![];
++    }
++    let uia: IUIAutomation = match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
++        Ok(u) => u,
++        Err(_) => return vec![],
++    };
++    let cond = match unsafe { uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("NotifyItemIcon")) } {
++        Ok(c) => c,
++        Err(_) => return vec![],
++    };
++    let mut raw: Vec<(isize, Vec<i32>, String)> = vec![];
++    for b in bridges {
++        unsafe {
++            let Ok(root) = uia.ElementFromHandle(b) else { continue };
++            let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else { continue };
++            let n = arr.Length().unwrap_or(0);
++            for idx in 0..n {
++                let Ok(el) = arr.GetElement(idx) else { continue };
++                let name = el.CurrentName().map(|s| s.to_string()).unwrap_or_default();
++                let trimmed = name.trim();
++                if trimmed.is_empty() {
++                    continue;
++                }
++                let rid = el.GetRuntimeId().map(|sa| read_rid(sa)).unwrap_or_default();
++                raw.push((id(b), rid, trimmed.to_string()));
++            }
++        }
++    }
++    if raw.is_empty() {
++        return vec![];
++    }
++    let reg = read_notify_icon_settings();
++    let mut out = Vec::with_capacity(raw.len());
++    for (bridge, rid, tip) in raw {
++        let matched = match_reg(&tip, &reg);
++        let (pin_key, exe, image) = if let Some(e) = matched {
++            let sub = format!(r"Control Panel\NotifyIconSettings\{}", e.key);
++            let pic = reg_bytes(HKEY_CURRENT_USER, &sub, "IconSnapshot").and_then(|b| image::decode(&b, 32).ok()).map(std::sync::Arc::new);
++            let exe = if e.exe.is_empty() { String::new() } else { resolve_known_folder(&e.exe) };
++            (format!("reg:{}", e.key), exe, pic)
++        } else {
++            (format!("uia:{}", normalize_tip(&tip)), String::new(), None)
++        };
++        out.push(Icon { pin_key, exe, tip, image, uia_bridge: bridge, uia_rid: rid, ..Default::default() });
++    }
++    out
++}
++
++fn find_uia_element(uia: &IUIAutomation, bridge: HWND, rid: &[i32], tip: &str) -> Option<IUIAutomationElement> {
++    unsafe {
++        let root = uia.ElementFromHandle(bridge).ok()?;
++        let cond = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("NotifyItemIcon")).ok()?;
++        let arr = root.FindAll(TreeScope_Descendants, &cond).ok()?;
++        let n = arr.Length().ok()?;
++        let mut by_name = None;
++        for idx in 0..n {
++            let Ok(el) = arr.GetElement(idx) else { continue };
++            if !rid.is_empty() && el.GetRuntimeId().is_ok_and(|sa| read_rid(sa).as_slice() == rid) {
++                return Some(el);
++            }
++            if by_name.is_none() {
++                if let Ok(name) = el.CurrentName() {
++                    if tips_match(&name.to_string(), tip) {
++                        by_name = Some(el);
++                    }
++                }
++            }
++        }
++        by_name
++    }
++}
++
++fn sync_uia(force: bool) {
++    let should = HOST.with_borrow_mut(|host| {
++        let Some(host) = host else { return false };
++        if !force && host.last_uia.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
++            return false;
++        }
++        host.last_uia = Some(Instant::now());
++        true
++    });
++    if !should {
++        return;
++    }
++    let uia = collect_explorer_uia();
++    let event = HOST.with_borrow_mut(|host| {
++        let host = host.as_mut()?;
++        let before = merge_icons(&host.icons, &host.uia);
++        host.uia = uia;
++        let after = merge_icons(&host.icons, &host.uia);
++        (before != after).then(|| (host.post.clone(), Event::Icons(after)))
++    });
++    if let Some((p, e)) = event {
++        p(e);
++    }
++}
++
+ fn explorer() -> Option<HWND> {
+     crate::taskbar::explorer_bars().into_iter().next()
+ }
+@@ -699,7 +1086,6 @@ fn badges(change: impl FnOnce(&mut Badges) -> bool) {
+ }
+ /// "Show badges on taskbar apps" in the settings of Windows.
+ pub(crate) fn badges_wanted() -> bool {
+-    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+     crate::util::reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarBadges") != Some(0)
+ }
+ 
+@@ -709,6 +1095,10 @@ const CALL: usize = 2;
+ const CALLS: [u32; 3] = [3, 12, 40];
+ /// Somebody looks at the icons, and one may be missing.
+ const LOOK: usize = 3;
++/// Once, a moment after the start, for what only Explorer's bridges know.
++const SETTLE: usize = 4;
++const REFRESH_MSG: u32 = WM_APP + 1;
++const SYNC_MSG: u32 = WM_APP + 2;
+ 
+ /// Windows that may have an icon. Many programs keep it in one that only takes messages, which no broadcast reaches.
+ fn owners() -> Vec<isize> {
+@@ -756,43 +1146,53 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                 let mut fallback = None;
+                 HOST.with_borrow_mut(|host| {
+                     let Some(host) = host else { return };
+-                    let Host { icons, post, restart, retired, asked, .. } = host;
++                    let Host { icons, uia, post, restart, retired, asked, .. } = host;
+                     let image = |i| image::from_hicon(HICON(i as _));
+                     let result = apply(&mut *icons, &r, image, crate::wins::exists, |i| {
+                         remember_icon(retired, &i);
+                         restart.remember(&i, window_pid);
+                     });
+-                    match result {
++                    let mut changed = match result {
+                         Some(mut changed) => {
+                             ok = LRESULT(1);
+                             if r.what <= MODIFY {
+-                                let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
+-                                let key = pin_key(&r, by_guid);
+-                                if let Some(icon) = icons.iter_mut().find(|i| i.pin_key == key) {
++                                let found = icons.iter_mut().find(|i| i.matches(r.named(), r.hwnd, r.uid) || (r.named() == 0 && (i.hwnd, i.uid) == (r.hwnd, r.uid)));
++                                if let Some(icon) = found {
+                                     if reuse_icon(retired, icon) {
+                                         changed = true;
+                                     }
+                                     if icon.image.is_none() && r.flags & NIF_ICON.0 != 0 && r.hicon == 0 {
+-                                        fallback = Some((key, icon.hwnd));
++                                        fallback = Some((icon.pin_key.clone(), icon.hwnd));
+                                     }
+                                 }
+                             }
+-                            if changed {
+-                                events.push((post.clone(), Event::Icons(icons.clone())));
+-                            }
++                            changed
+                         }
+                         // Explorer knows this icon, so it is a real one that we missed. Its program hears that there is none, and
+-                        // may add it in the proper way, with all we cannot learn from a change.
+-                        None if r.what == MODIFY && through.0 != 0 => {
+-                            ok = LRESULT(0);
+-                            if adopt(&mut *icons, &r, image, crate::wins::exists) {
+-                                events.push((post.clone(), Event::Icons(icons.clone())));
+-                            }
++                        // may add it in the proper way, with all we cannot learn from a change. Until then what it said is shown.
++                        None if matches!(r.what, MODIFY | SETVERSION) && through.0 != 0 => {
++                            // A version is no change: what Explorer said stands.
++                            ok = if r.what == MODIFY { LRESULT(0) } else { through };
+                             if asked.again(r.hwnd) {
+                                 ask.push(r.hwnd);
+                             }
++                            adopt(&mut *icons, &r, image, crate::wins::exists) || adopt_partly(&mut *icons, &r, image, crate::wins::exists)
+                         }
+-                        None => {}
++                        None => false,
++                    };
++                    // Without a picture of its own, one is read from its window's class. Only that: asking the window itself
++                    // would wait for its program, which waits for us right now.
++                    if r.what != DELETE && r.flags & NIF_ICON.0 == 0 {
++                        let this = |i: &&mut Icon| i.matches(r.named(), r.hwnd, r.uid) || (r.named() == 0 && (i.hwnd, i.uid) == (r.hwnd, r.uid));
++                        if let Some(o) = icons.iter_mut().find(this).filter(|o| o.image.is_none() && o.hwnd != 0) {
++                            if let Some(p) = window_class_icon(hwnd(o.hwnd)) {
++                                o.image = Some(p.into());
++                                changed = true;
++                            }
++                        }
++                    }
++                    if changed {
++                        events.push((post.clone(), Event::Icons(merge_icons(icons, uia))));
+                     }
+                     if r.has_balloon() {
+                         let icon = icons.iter().find(|i| i.matches(r.named(), r.hwnd, r.uid)).cloned();
+@@ -808,7 +1208,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                             let host = host.as_mut()?;
+                             let icon = host.icons.iter_mut().find(|i| i.pin_key == key && i.image.is_none())?;
+                             icon.image = Some(p.into());
+-                            Some((host.post.clone(), host.icons.clone()))
++                            Some((host.post.clone(), host.all()))
+                         });
+                         if let Some((p, icons)) = found {
+                             p(Event::Icons(icons));
+@@ -838,6 +1238,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                 call(HOST.with_borrow_mut(|host| host.as_mut().map(Host::missing)).unwrap_or_default());
+                 LRESULT(0)
+             }
++            WM_TIMER if w.0 == SETTLE => {
++                // Once the programs had a moment to answer, what only Explorer's bridges know is added.
++                let _ = KillTimer(Some(h), SETTLE);
++                sync_uia(true);
++                LRESULT(0)
++            }
+             WM_TIMER => {
+                 let bar = explorer().map_or(0, id);
+                 // A new Explorer has a new list.
+@@ -860,7 +1266,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                 let dead = HOST.with_borrow_mut(|host| {
+                     let host = host.as_mut()?;
+                     let n = host.icons.len();
+-                    host.icons.retain(|i| IsWindow(Some(hwnd(i.hwnd))).as_bool());
++                    // One known by its GUID alone has no window to outlive.
++                    host.icons.retain(|i| if i.hwnd != 0 { IsWindow(Some(hwnd(i.hwnd))).as_bool() } else { i.guid != 0 });
+                     if bar != host.restart.bar {
+                         host.asked = Asked::default();
+                     }
+@@ -871,7 +1278,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                         let more = host.missing();
+                         ask = smooth_core::tray_refresh::after_raise(std::mem::take(&mut ask), more, host.icons.iter().map(|i| i.hwnd), std::process::id(), window_pid(bar), window_pid);
+                     }
+-                    (n != host.icons.len()).then(|| (host.post.clone(), host.icons.clone()))
++                    (n != host.icons.len()).then(|| (host.post.clone(), host.all()))
+                 });
+                 if let Some((p, i)) = dead {
+                     p(Event::Icons(i));
+@@ -883,6 +1290,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                 }
+                 LRESULT(0)
+             }
++            REFRESH_MSG => {
++                // Asked for by hand: in front again, every program without an icon is asked once more however often it
++                // was asked before, and the bridges are read again.
++                let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
++                let ask = HOST.with_borrow_mut(|host| {
++                    let host = host.as_mut()?;
++                    host.asked = Asked::default();
++                    Some(host.missing())
++                });
++                call(ask.unwrap_or_default());
++                sync_uia(true);
++                LRESULT(0)
++            }
++            SYNC_MSG => {
++                sync_uia(false);
++                LRESULT(0)
++            }
+             WM_CLOSE => {
+                 let _ = DestroyWindow(h);
+                 LRESULT(0)
+@@ -900,19 +1324,34 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+     }
+ }
+ 
++unsafe extern "system" fn default_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
++    unsafe { DefWindowProcW(h, m, w, l) }
++}
++
+ /// Start collecting icons. Programs are asked to send theirs again.
+ pub fn start(post: Post<Event>) {
+     if WINDOW.load(Relaxed) != 0 {
+         return;
+     }
+     crate::util::thread("tray", move || unsafe {
+-        let Ok(hi) = GetModuleHandleW(None) else { return };
++        // For reading Explorer's tray bridges with UI Automation.
++        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
++        let Ok(hi) = GetModuleHandleW(None) else {
++            CoUninitialize();
++            return;
++        };
+         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
+         RegisterClassW(&wc);
+-        HOST.set(Some(Host { icons: vec![], badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), retired: vec![], calls: 0 }));
++        let notify_wc = WNDCLASSW { lpfnWndProc: Some(default_proc), hInstance: hi.into(), lpszClassName: w!("TrayNotifyWnd"), ..Default::default() };
++        RegisterClassW(&notify_wc);
++        let pager_wc = WNDCLASSW { lpfnWndProc: Some(default_proc), hInstance: hi.into(), lpszClassName: w!("SysPager"), ..Default::default() };
++        RegisterClassW(&pager_wc);
++        HOST.set(Some(Host { icons: vec![], uia: vec![], last_uia: None, badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), retired: vec![], calls: 0 }));
+         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
+-        // Programs look for the notification area inside.
+-        let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
++        // Programs look for the notification area inside (`Shell_TrayWnd` -> `TrayNotifyWnd` -> `SysPager`).
++        if let Ok(notify) = CreateWindowExW(Default::default(), w!("TrayNotifyWnd"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None) {
++            let _ = CreateWindowExW(Default::default(), w!("SysPager"), None, WS_CHILD, 0, 0, 0, 0, Some(notify), None, Some(hi.into()), None);
++        }
+         // Programs running as administrator are allowed to talk to us, and so are the ones below. If it is us who run as
+         // administrator, the one below is Explorer, with what it tells its own taskbar.
+         let open = |h| {
+@@ -948,6 +1387,7 @@ pub fn start(post: Post<Event>) {
+         // What is maximised may have asked Explorer already.
+         crate::taskbar::look_again();
+         SetTimer(Some(h), CALL, CALLS[0] * 1000, None);
++        SetTimer(Some(h), SETTLE, 800, None);
+         let mut m = MSG::default();
+         while GetMessageW(&mut m, None, 0, 0).as_bool() {
+             DispatchMessageW(&m);
+@@ -958,9 +1398,27 @@ pub fn start(post: Post<Event>) {
+         }
+         let _ = UnregisterClassW(&class, Some(hi.into()));
+         WINDOW.store(0, Relaxed);
++        let _ = UnregisterClassW(w!("SysPager"), Some(hi.into()));
++        let _ = UnregisterClassW(w!("TrayNotifyWnd"), Some(hi.into()));
+         let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hi.into()));
++        CoUninitialize();
+     });
+ }
++/// Raise Smooth's tray host back to the top, ask running apps without an icon to register theirs again,
++/// and read the remaining icons from Explorer's XAML tray bridges. For a click on Refresh and after Explorer restarts.
++pub fn refresh() {
++    let h = WINDOW.load(Relaxed);
++    if h != 0 {
++        let _ = unsafe { PostMessageW(Some(hwnd(h)), REFRESH_MSG, WPARAM(0), LPARAM(0)) };
++    }
++}
++/// Read Explorer's XAML tray bridges again, at most every two seconds. For when the icons are looked at.
++pub fn sync() {
++    let h = WINDOW.load(Relaxed);
++    if h != 0 {
++        let _ = unsafe { PostMessageW(Some(hwnd(h)), SYNC_MSG, WPARAM(0), LPARAM(0)) };
++    }
++}
+ /// Ask the programs without an icon once more, as long as they were not asked too often already.
+ pub fn ask_again() {
+     let h = WINDOW.load(Relaxed);
+@@ -1063,10 +1521,44 @@ impl Hover {
+ }
+ 
+ /// Tell the icon's owner it was clicked at a point on screen. `place`: where the icon itself is.
+-pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
++/// Returns `false` if nobody could be told yet (for example, one taken in from a change that left out its message); its
++/// program is then asked to add the icon properly.
++pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) -> bool {
++    if i.uia_bridge != 0 {
++        let (bridge, rid, tip) = (i.uia_bridge, i.uia_rid.clone(), i.tip.clone());
++        crate::util::thread("tray-uia", move || unsafe {
++            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
++            if let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
++                if let Some(el) = find_uia_element(&uia, hwnd(bridge), &rid, &tip) {
++                    let _ = AllowSetForegroundWindow(ASFW_ANY);
++                    match c {
++                        Click::Left | Click::Double => {
++                            if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
++                                let _ = inv.Invoke();
++                            }
++                        }
++                        Click::Right => {
++                            if let Ok(el3) = el.cast::<IUIAutomationElement3>() {
++                                let _ = el3.ShowContextMenu();
++                            }
++                        }
++                        Click::Middle => {}
++                    }
++                } else {
++                    // It is gone from Explorer too.
++                    sync();
++                }
++            }
++            CoUninitialize();
++        });
++        return true;
++    }
+     unsafe {
+         if !reachable(i) {
+-            return;
++            if i.callback == 0 && crate::wins::exists(i.hwnd) {
++                call(vec![i.hwnd]);
++            }
++            return false;
+         }
+         *CLICKED.lock().unwrap() = Some(Located::new(i, place));
+         let _ = AllowSetForegroundWindow(owner_pid(i));
+@@ -1096,6 +1588,7 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
+                 send(WM_MBUTTONUP);
+             }
+         }
++        true
+     }
+ }
+ pub fn window_pid(w: isize) -> u32 {
+@@ -1354,7 +1847,7 @@ mod tests {
+             let Some(mut changed) = apply(l, r, image, |_| true, |i| remember_icon(retired, &i)) else {
+                 return;
+             };
+-            let key = pin_key(r, r.flags & NIF_GUID.0 != 0 && r.guid != 0);
++            let key = pin_key(r, r.flags & NIF_GUID.0 != 0 && r.guid != 0, "");
+             if let Some(icon) = l.iter_mut().find(|i| i.pin_key == key) {
+                 if reuse_icon(retired, icon) {
+                     changed = true;
+@@ -1461,7 +1954,61 @@ mod tests {
+     fn rubbish_is_refused() {
+         assert_eq!(parse(&[]), None);
+         assert_eq!(parse(&[1; 40]), None);
+-        assert!(parse(&wire(ADD, 1, 0, "a")[..40]).is_some_and(|r| r.tip.is_empty()));
++        // Legacy short NOTIFYICONDATA buffers still yield their available tooltip prefix.
++        assert_eq!(parse(&wire(ADD, 1, NIF_TIP.0, "abc")[..40]).unwrap().tip, "abc");
++        assert!(parse(&wire(ADD, 1, 0, "")[..32]).is_some_and(|r| r.tip.is_empty()));
++    }
++    #[test]
++    fn pre_existing_icon_is_adopted_on_modify_when_explorer_knows_it() {
++        let mut l = vec![];
++        // Explorer knows it, but the change says neither how to tell its program about clicks nor what it looks like.
++        assert!(adopt_partly(&mut l, &parse(&wire(MODIFY, 9, NIF_TIP.0, "NVIDIA")).unwrap(), |_| None, |_| true));
++        assert_eq!((l.len(), l[0].tip.as_str(), l[0].callback, l[0].has_callback()), (1, "NVIDIA", 0, false));
++        // A later NIM_ADD after TaskbarCreated fills in callback without creating a duplicate.
++        assert_eq!(apply(&mut l, &parse(&wire(ADD, 9, NIF_MESSAGE.0 | NIF_TIP.0, "NVIDIA")).unwrap(), |_| None, |_| true, drop), Some(true));
++        assert_eq!((l.len(), l[0].callback), (1, 1234));
++        // SETVERSION on an Explorer-known icon also adopts it.
++        let mut version = wire(SETVERSION, 11, 0, "");
++        version[8 + 800] = 4;
++        assert!(adopt_partly(&mut l, &parse(&version).unwrap(), |_| None, |_| true));
++        assert_eq!((l.len(), l[1].uid, l[1].version), (2, 11, 4));
++        // Only changes are taken in, and only for an icon that can be named.
++        assert!(!adopt_partly(&mut l, &parse(&wire(DELETE, 12, 0, "")).unwrap(), |_| None, |_| true));
++        let mut nameless = parse(&wire(MODIFY, 13, NIF_TIP.0, "x")).unwrap();
++        nameless.hwnd = 0;
++        assert!(!adopt_partly(&mut l, &nameless, |_| None, |_| true) && l.len() == 2);
++        // Taken in by number, it becomes the icon named by GUID once that comes.
++        let named = Request { flags: NIF_GUID.0 | NIF_MESSAGE.0, guid: 77, ..parse(&wire(ADD, 11, 0, "")).unwrap() };
++        assert_eq!(apply(&mut l, &named, |_| None, |_| true, drop), Some(true));
++        assert_eq!((l.len(), l[1].guid, l[1].callback), (2, 77, 1234));
++    }
++    #[test]
++    fn uia_supplement_deduplicates_and_matches_registry_metadata() {
++        let native = vec![Icon { hwnd: 1, tip: "微信".into(), ..Default::default() }, Icon { hwnd: 2, tip: "magpie 今日\n352M token".into(), ..Default::default() }];
++        let uia = vec![
++            Icon { tip: " 微信".into(), uia_bridge: 10, ..Default::default() },
++            Icon { tip: "magpie 今日 352M token（完整版）".into(), uia_bridge: 10, ..Default::default() },
++            Icon { tip: "NVIDIA 设置".into(), uia_bridge: 10, ..Default::default() },
++            Icon { tip: "锐捷SSLVPN".into(), uia_bridge: 10, ..Default::default() },
++        ];
++        let merged = merge_icons(&native, &uia);
++        assert_eq!(merged.len(), 4);
++        assert_eq!(merged[2].tip, "NVIDIA 设置");
++        assert_eq!(merged[3].tip, "锐捷SSLVPN");
++        assert!(merged[3].has_callback() && merged[3].listed());
++
++        let reg = vec![
++            RegEntry { key: "1".into(), tip: "已为您拦截1次弹窗".into(), publisher: String::new(), exe: r"C:\LenovoTray.exe".into(), has_snapshot: true },
++            RegEntry { key: "2".into(), tip: "NVIDIA 设置".into(), publisher: String::new(), exe: r"C:\NVDisplay.Container.exe".into(), has_snapshot: true },
++            RegEntry { key: "3".into(), tip: String::new(), publisher: String::new(), exe: r"E:\RG-SSLVPN\RG-SSLVPN.exe".into(), has_snapshot: true },
++            RegEntry { key: "4".into(), tip: String::new(), publisher: "NVIDIA Corporation".into(), exe: r"C:\NVDisplay.Container.exe".into(), has_snapshot: true },
++        ];
++        assert_eq!(match_reg("已为您拦截1次弹窗 已为您拦截12次弹窗", &reg).map(|e| e.key.as_str()), Some("1"));
++        assert_eq!(match_reg("NVIDIA 设置", &reg).map(|e| e.key.as_str()), Some("2"));
++        assert_eq!(match_reg("锐捷SSLVPN", &reg).map(|e| e.key.as_str()), Some("3"));
++        assert_eq!(match_reg("NVIDIA GeForce RTX 3050 Laptop GPU（非活动）", &reg).map(|e| e.key.as_str()), Some("4"));
++        assert!(parse_guid("{6D809377-6AF0-444B-8957-A3773F02200E}").is_some());
++        assert!(parse_guid("not-a-guid").is_none());
+     }
+     #[test]
+     fn only_the_hidden_taskbar_is_no_bar_that_waits() {
+diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
+index b5371e8..acfde44 100644
+--- a/crates/shell/src/acts.rs
++++ b/crates/shell/src/acts.rs
+@@ -658,6 +658,7 @@ impl App {
+                 self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
+             }
+             Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
++            Act::TrayRefresh => tray::refresh(),
+ 
+             Act::Wallpaper(p) => {
+                 let (x, y) = self.screen(at.monitor).map_or((0, 0), |s| (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2));
+@@ -871,7 +872,7 @@ impl App {
+         self.close(false);
+         self.starts(id);
+         let (x, y) = self.pointer();
+-        tray::click(i, tray::Click::Left, x, y, windows::Win32::Foundation::RECT { left: x, top: y, right: x + 1, bottom: y + 1 });
++        let _ = tray::click(i, tray::Click::Left, x, y, windows::Win32::Foundation::RECT { left: x, top: y, right: x + 1, bottom: y + 1 });
+         self.unanswered = Some((id.into(), front));
+         self.later(Tick::Answer, 1000);
+     }
+@@ -957,9 +958,29 @@ impl App {
+                 point = (r.x, r.y);
+             }
+             let (x, y, place) = screen.on_desktop(point, at.from);
++            let pid = tray::owner_pid(&t);
++            if !t.has_callback() {
++                // Taken in from a change that left out its message: its program is asked to add the icon properly, and
++                // meanwhile the click does what it can.
++                tray::click(&t, c, x, y, place);
++                match c {
++                    tray::Click::Right => {
++                        let end = (pid != 0 && !wins::is_shell(pid)).then_some(pid);
++                        self.open_menu(What::Menu(Menu::Tray(end, t.pin_key.clone())), at.monitor, at.x, at.y);
++                    }
++                    tray::Click::Left | tray::Click::Double => {
++                        if let Some(w) = self.st.wins.iter().find(|w| pid != 0 && w.pid == pid).map(|w| w.hwnd) {
++                            self.close(false);
++                            wins::activate(w);
++                        }
++                    }
++                    tray::Click::Middle => {}
++                }
++                return;
++            }
+             // Some programs open their menu with the left button too.
+             if c == tray::Click::Right || self.shown.panel.is_none() {
+-                self.begin_tray_menu(screen.input, t.hwnd, tray::owner_pid(&t));
++                self.begin_tray_menu(screen.input, t.hwnd, pid);
+             }
+             tray::click(&t, c, x, y, place);
+         }
+diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
+index 47b98d2..f9614d9 100644
+--- a/crates/shell/src/app.rs
++++ b/crates/shell/src/app.rs
+@@ -180,6 +180,8 @@ pub enum Tick {
+     TrayClick,
+     /// Give a tray app time to take focus or finish exiting.
+     TrayMenu,
++    /// Re-raise Smooth's tray host and ask running apps to re-register icons after Explorer restarts.
++    TrayRefresh,
+     /// The Start menu of Windows is there although the key is ours.
+     Start,
+     /// Has a program done something about the click on its message?
+@@ -1272,6 +1274,11 @@ impl App {
+                 }
+             }
+             Tick::TrayMenu => self.tray_foreground(true),
++            Tick::TrayRefresh => {
++                if !self.run.trial && self.st.cfg.general.replace_taskbar {
++                    tray::refresh();
++                }
++            }
+             Tick::Start => self.replace_start(),
+             Tick::Answer => {
+                 if let Some((id, _)) = self.unanswered.take().filter(|u| u.1 == wins::foreground()) {
+@@ -1443,6 +1450,10 @@ impl App {
+                     }
+                     self.reserve();
+                     self.after(Tick::Windows, 40);
++                    // The new Explorer has its own bridges, and programs may have sent their icons to it meanwhile.
++                    if !self.run.trial && self.st.cfg.general.replace_taskbar {
++                        self.later(Tick::TrayRefresh, 600);
++                    }
+                 }
+                 self.after(Tick::Cover, 1500);
+             }
+@@ -1700,7 +1711,8 @@ impl App {
+             self.dirty |= topic::APPS;
+         }
+         // The time goes to the browser, not to a profile that may be gone tomorrow.
+-        self.used.0 = self.st.owner.get(&h).map(|id| self.st.profile(id).map_or(id, |p| &p.app).clone()).unwrap_or_default();
++        // A window known only by itself has no app to count its time for.
++        self.used.0 = self.st.owner.get(&h).filter(|id| !id.starts_with(WINDOW_ID)).map(|id| self.st.profile(id).map_or(id, |p| &p.app).clone()).unwrap_or_default();
+     }
+ 
+     fn track(&mut self, t: Option<media::Track>) {
+@@ -2572,24 +2584,32 @@ impl App {
+                 st.profiles.contains_key(&w.aumid)
+             };
+             let id = own.unwrap_or_else(|| {
++                let fallback;
+                 let app = match smooth_core::tasks::match_window(&w.aumid, &w.exe, &w.title, was, &apps, &shared) {
+                     Some(i) if profile(apps[i].0) => &w.aumid,
+                     Some(i) => apps[i].0,
+-                    // A pinned program that is not in the app list goes by its path.
+-                    None if !w.exe.is_empty() => &w.exe,
+-                    None => &w.aumid,
++                    // A pinned program that is not in the app list goes by its path, or else by the window itself: one whose
++                    // program may not be asked (running as administrator, or protected) would otherwise share the empty id.
++                    None => {
++                        fallback = fallback_window_id(w.hwnd, &w.exe, &w.aumid);
++                        &fallback
++                    }
+                 };
+                 smooth_core::tasks::pinned_as(app, &pins, &st.shortcuts).to_string()
+             });
+             owner.insert(w.hwnd, id);
+         }
+         let left_out = smooth_core::tasks::left_out(all.iter().map(|(w, aside)| (owner[&w.hwnd].as_str(), *aside)));
+-        for id in owner.values() {
+-            if id.contains(":\\") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
++        for (w, _) in &all {
++            let id = &owner[&w.hwnd];
++            if id.starts_with(WINDOW_ID) {
++                st.names.insert(id.clone(), w.title.clone());
++            } else if id.contains(":\\") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
+                 st.names.insert(id.clone(), util::file_stem(id));
+                 jobs::describe(&self.link, id.clone());
+             }
+         }
++        st.names.retain(|k, _| !k.starts_with(WINDOW_ID) || owner.values().any(|o| o == k));
+         let list: Vec<wins::Win> = all
+             .into_iter()
+             .filter(|(w, aside)| smooth_core::tasks::shown(&owner[&w.hwnd], *aside, &st.cfg.bar.always_show))
+@@ -2995,6 +3015,8 @@ impl App {
+         }
+         if matches!(w, What::Quick(Quick::Main | Quick::Tray) | What::Widget(Island::Tray)) {
+             tray::ask_again();
++            // And what only Explorer's bridges know, such as programs running as administrator that were there before us.
++            tray::sync();
+         }
+         match w {
+             What::Start => {
+@@ -4036,6 +4058,21 @@ fn in_sight<'a>(wins: &'a [wins::Win], behind: &'a [isize]) -> impl Iterator<Ite
+     wins.iter().filter(|w| !w.minimized && !behind.contains(&w.hwnd) && !wins::elsewhere(w.hwnd))
+ }
+ 
++/// What the id of a window starts with when it has nothing better.
++pub const WINDOW_ID: &str = "window:";
++/// Fallback app id when a window did not match any installed app. Elevated or protected
++/// processes may refuse the process-path query; keep those windows distinct instead of
++/// collapsing them all into the empty id (which rendered as `?`).
++fn fallback_window_id(hwnd: isize, exe: &str, aumid: &str) -> String {
++    if !exe.is_empty() {
++        exe.to_string()
++    } else if !aumid.is_empty() {
++        aumid.to_string()
++    } else {
++        format!("{WINDOW_ID}{hwnd}")
++    }
++}
++
+ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
+     (listening && playing).then_some(incoming)
+ }
+@@ -4177,6 +4214,14 @@ mod tests {
+         assert!(progress_moves(true, 0.0, 60.0));
+     }
+ 
++    #[test]
++    fn protected_windows_keep_distinct_window_ids() {
++        assert_eq!(fallback_window_id(101, r"C:\App\a.exe", ""), r"C:\App\a.exe");
++        assert_eq!(fallback_window_id(101, "", "App.Id"), "App.Id");
++        assert_eq!(fallback_window_id(101, "", ""), "window:101");
++        assert_ne!(fallback_window_id(101, "", ""), fallback_window_id(202, "", ""));
++    }
++
+     #[test]
+     fn a_bar_next_to_a_game_is_still_measured() {
+         assert_eq!(measure_every(true, false, true, 30), Some(5000));
+diff --git a/crates/shell/src/icons.rs b/crates/shell/src/icons.rs
+index 275e02e..332554b 100644
+--- a/crates/shell/src/icons.rs
++++ b/crates/shell/src/icons.rs
+@@ -39,6 +39,10 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
+         return None;
+     }
+     let round = |p| if ROUND.load(Relaxed) { image::round_off(p) } else { p };
++    // A window whose program may not be asked, which goes by itself (see `app::WINDOW_ID`).
++    if let Some(h) = key.strip_prefix("window:").and_then(|h| h.parse::<isize>().ok()) {
++        return wins::icon(h).map(round);
++    }
+     let ext = std::path::Path::new(key).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+     // An icon chosen by the user.
+     if key.contains(":\\") && ["png", "jpg", "jpeg", "ico", "webp", "bmp"].contains(&ext.as_str()) {
+diff --git a/crates/shell/src/input.rs b/crates/shell/src/input.rs
+index 02fab31..c3e94bf 100644
+--- a/crates/shell/src/input.rs
++++ b/crates/shell/src/input.rs
+@@ -334,7 +334,7 @@ impl App {
+     }
+     /// Icons have come or gone: the one on the pointer may be among them, and a panel without any has nothing to show.
+     pub fn check_tray(&mut self) {
+-        if self.st.tray_drag.as_ref().is_some_and(|d| !self.st.tray.iter().any(|t| t.available() && t.pin_key == d.key)) {
++        if self.st.tray_drag.as_ref().is_some_and(|d| !self.st.tray.iter().any(|t| t.listed() && t.pin_key == d.key)) {
+             win::capture(None);
+             self.let_go();
+         }
+diff --git a/crates/shell/src/layout.rs b/crates/shell/src/layout.rs
+index 4ef726f..c8ddd89 100644
+--- a/crates/shell/src/layout.rs
++++ b/crates/shell/src/layout.rs
+@@ -373,8 +373,10 @@ mod tests {
+         st.tray.push(icon);
+         let shown = islands(&st, &sh, &mut ctx, None);
+         assert!(shown.iter().any(|(i, r)| *i == Island::Tray && r.w > 0.0));
++        // Hidden or temporarily icon-less pinned tray entries remain visible on the bar;
++        // the Tray island collapses only when no pinned tray entry is running.
+         st.tray[0].hidden = true;
+-        assert_eq!(islands(&st, &sh, &mut ctx, None), original);
++        assert_eq!(islands(&st, &sh, &mut ctx, None), shown);
+         st.tray[0].hidden = false;
+         assert_eq!(islands(&st, &sh, &mut ctx, None), shown);
+         // A program can give the same number to all of its icons, one window each: one pin shows them all.
+diff --git a/crates/shell/src/overlay.rs b/crates/shell/src/overlay.rs
+index bb24ba1..ff56621 100644
+--- a/crates/shell/src/overlay.rs
++++ b/crates/shell/src/overlay.rs
+@@ -1135,7 +1135,7 @@ impl Overlay {
+         if !all.inset(-12.0, -12.0).contains(x, y) {
+             return if pinned { TrayDrop::Out } else { TrayDrop::Keep };
+         }
+-        let others: Vec<&String> = st.cfg.bar.tray_pins.iter().filter(|k| *k != key && st.tray.iter().any(|t| t.available() && t.pin_key == **k)).collect();
++        let others: Vec<&String> = st.cfg.bar.tray_pins.iter().filter(|k| *k != key && st.tray.iter().any(|t| t.listed() && t.pin_key == **k)).collect();
+         // Without pins there is no place of their own yet, so the whole bar takes it.
+         if others.is_empty() {
+             return if pinned { TrayDrop::Keep } else { TrayDrop::Pin(None) };
+diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
+index e08e3f7..5a9b722 100644
+--- a/crates/shell/src/state.rs
++++ b/crates/shell/src/state.rs
+@@ -374,6 +374,7 @@ pub enum Act {
+     Plan(u128),
+     Tray(usize),
+     TrayMenu(usize),
++    TrayRefresh,
+     Wallpaper(String),
+     ScreenDay(i64),
+     RunDialog,
+@@ -1252,7 +1253,7 @@ impl State {
+         if let Some(d) = self.tray_drag.as_ref().filter(|d| d.to != TrayDrop::Keep) {
+             d.pins(bar.to_mut());
+         }
+-        let of = |key: &String| (0..self.tray.len()).filter(|i| self.tray[*i].available() && self.tray[*i].pin_key == *key).collect::<Vec<_>>();
++        let of = |key: &String| (0..self.tray.len()).filter(|i| self.tray[*i].listed() && self.tray[*i].pin_key == *key).collect::<Vec<_>>();
+         bar.tray_pins.iter().flat_map(of).collect()
+     }
+     /// The names of the graphics cards. Two of the same model cannot be told apart.
+@@ -1262,10 +1263,11 @@ impl State {
+         all.dedup();
+         all
+     }
+-    /// All tray icons somebody wants to see, in their order for the panels.
++    /// All tray icons somebody wants to see, in their order for the panels. Those Windows was told to hide and those whose
++    /// picture has not come yet are among them, or the list looks incomplete and they cannot be pinned.
+     pub fn tray_icons(&self) -> Vec<usize> {
+         let bar = &self.cfg.bar;
+-        let mut all: Vec<usize> = (0..self.tray.len()).filter(|i| self.tray[*i].available() && !bar.tray_hidden.contains(&self.tray[*i].pin_key)).collect();
++        let mut all: Vec<usize> = (0..self.tray.len()).filter(|i| self.tray[*i].listed() && !bar.tray_hidden.contains(&self.tray[*i].pin_key)).collect();
+         all.sort_by_key(|i| bar.tray_order.iter().position(|k| *k == self.tray[*i].pin_key).unwrap_or(usize::MAX));
+         if let Some(TrayDrag { key, to: TrayDrop::Among(there), .. }) = &self.tray_drag {
+             let at = |k: &String| all.iter().position(|i| self.tray[*i].pin_key == *k);
+diff --git a/crates/shell/src/views/menu.rs b/crates/shell/src/views/menu.rs
+index 0b5aa37..da36216 100644
+--- a/crates/shell/src/views/menu.rs
++++ b/crates/shell/src/views/menu.rs
+@@ -54,10 +54,13 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
+             let windows = st.windows_on(id, ctx.monitor).len();
+             let open = windows > 0;
+             let game = id.starts_with("steam:");
++            // A window whose program may not be asked has no app to open, pin or change: only its windows can be shown,
++            // closed or ended.
++            let window_only = id.starts_with("window:");
+             let mut v = vec![];
+             // Above the rest, as on the taskbar of Windows. The other lines need about 400 pixels.
+             let most = (((ctx.h - 480.0) / ROW) as usize).clamp(3, 12);
+-            for group in jumps::fit(&st.jumps, most, &["New window", tr("New window")]) {
++            for group in jumps::fit(&st.jumps, most, &["New window", tr("New window")]).into_iter().filter(|_| !window_only) {
+                 let glyph = if group.title.is_empty() { g::RIGHT } else { g::CLOCK };
+                 if !group.title.is_empty() {
+                     v.push(i(QUESTION, &group.title, Act::None));
+@@ -66,33 +69,39 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
+                 v.extend(group.jumps.iter().map(|j| i(glyph, &j.label, act(j))));
+                 v.push(None);
+             }
+-            if open && !game {
+-                v.push(i(g::ADD, tr("New window"), Act::NewWindow(id.clone())));
+-            } else if !open {
+-                v.push(i(g::WINDOW, tr("Open"), Act::Launch(id.clone())));
+-            }
+-            if st.in_tray {
+-                let (k, on) = (id.clone(), st.cfg.bar.by_tray.contains(id));
+-                let act = Act::Set(std::rc::Rc::new(move |c: &mut Config| if on { c.bar.by_tray.retain(|x| *x != k) } else { c.bar.by_tray.push(k.clone()) }));
+-                v.push(i(if on { g::CHECK } else { NONE }, tr("Open by its tray icon"), act));
+-            }
+-            if !game {
+-                v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
++            if !window_only {
++                if open && !game {
++                    v.push(i(g::ADD, tr("New window"), Act::NewWindow(id.clone())));
++                } else if !open {
++                    v.push(i(g::WINDOW, tr("Open"), Act::Launch(id.clone())));
++                }
++                if st.in_tray {
++                    let (k, on) = (id.clone(), st.cfg.bar.by_tray.contains(id));
++                    let act = Act::Set(std::rc::Rc::new(move |c: &mut Config| if on { c.bar.by_tray.retain(|x| *x != k) } else { c.bar.by_tray.push(k.clone()) }));
++                    v.push(i(if on { g::CHECK } else { NONE }, tr("Open by its tray icon"), act));
++                }
++                if !game {
++                    v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
++                }
++                v.extend(search::place(st, id).map(|(glyph, label, act)| i(glyph, label, act)));
+             }
+-            v.extend(search::place(st, id).map(|(glyph, label, act)| i(glyph, label, act)));
+             if windows > 1 {
+                 // The way to them without a mouse to hover with.
+                 v.push(i(g::APPS, tr("All windows"), Act::Windows(id.clone())));
+             }
+-            v.push(None);
+-            v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
+-            v.push(i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())));
+-            if st.cfg.bar.icons.contains_key(id) {
+-                v.push(i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())));
++            if !window_only {
++                v.push(None);
++                v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
++                v.push(i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())));
++                if st.cfg.bar.icons.contains_key(id) {
++                    v.push(i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())));
++                }
++                v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
+             }
+-            v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
+             if open {
+-                v.push(None);
++                if !v.is_empty() {
++                    v.push(None);
++                }
+                 // Explorer is also the desktop.
+                 if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
+                     v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone(), None)));
+diff --git a/crates/shell/src/views/mod.rs b/crates/shell/src/views/mod.rs
+index ad17140..e816c38 100644
+--- a/crates/shell/src/views/mod.rs
++++ b/crates/shell/src/views/mod.rs
+@@ -194,6 +194,8 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
+         What::Settings(_) if settings::finding(st) => ("settings".into(), "find".into()),
+         What::Settings(p) => ("settings".into(), format!("{p:?}")),
+         What::Tip(_) => ("tip".into(), String::new()),
++        // The mixer and the list of tiles and tray icons scroll apart from each other.
++        What::Quick(Quick::Main) => (format!("{w:?}"), if st.mixer { "mixer".into() } else { String::new() }),
+         w => (format!("{w:?}"), String::new()),
+     };
+     Key { shell, content }
+diff --git a/crates/shell/src/views/quick.rs b/crates/shell/src/views/quick.rs
+index 1629089..bcabf8a 100644
+--- a/crates/shell/src/views/quick.rs
++++ b/crates/shell/src/views/quick.rs
+@@ -27,16 +27,38 @@ fn tray(st: &State) -> Vec<usize> {
+ }
+ /// All that can be pinned, and last those that are hidden.
+ fn every_tray(st: &State) -> Vec<usize> {
+-    let hidden = |i: &usize| st.tray[*i].available() && st.cfg.bar.tray_hidden.contains(&st.tray[*i].pin_key);
++    let hidden = |i: &usize| st.tray[*i].listed() && st.cfg.bar.tray_hidden.contains(&st.tray[*i].pin_key);
+     st.tray_icons().into_iter().chain((0..st.tray.len()).filter(hidden)).collect()
+ }
+ 
+ fn tray_label(st: &State, i: usize) -> String {
+-    let tip = &st.tray[i].tip;
+-    if tip.is_empty() {
+-        tr("App in the background").to_string()
++    let t = &st.tray[i];
++    if t.tip.is_empty() {
++        // Without words of its own: the name of its program, as far as it can be learned.
++        let key = &t.pin_key;
++        let exe_stem = (!t.exe.is_empty()).then(|| smooth_platform::util::file_stem(&t.exe)).filter(|s| !s.is_empty());
++        key.strip_prefix("app:")
++            .and_then(|s| s.rsplit_once(':').map(|(name, _)| name))
++            .filter(|name| !name.is_empty())
++            .map(str::to_string)
++            .or(exe_stem)
++            .or_else(|| key.strip_prefix("class:").and_then(|s| s.rsplit_once(':').map(|(name, _)| name)).filter(|name| !name.is_empty()).map(str::to_string))
++            .unwrap_or_else(|| tr("App in the background").to_string())
+     } else {
+-        tip.replace(['\r', '\n'], " ")
++        t.tip.replace(['\r', '\n'], " ")
++    }
++}
++
++/// Its picture, or else that of its program, or else the first letter of its name.
++fn tray_picture(ui: &Ui, i: usize, r: Rect, label: &str) {
++    let key = format!("tray:{i}");
++    let exe = &ui.st.tray[i].exe;
++    if ui.st.icon(&key).is_some() {
++        ui.picture(&IconRef::File(key), r);
++    } else if !exe.is_empty() && ui.st.icon(exe).is_some() {
++        ui.picture(&IconRef::File(exe.clone()), r);
++    } else {
++        letter(ui.p, &ui.c, label, r);
+     }
+ }
+ 
+@@ -54,7 +76,7 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
+         // It hangs on the pointer, and this is where it would go.
+         ui.p.fill(q.center(26.0, 26.0), 9.0, ui.c.track);
+     } else {
+-        ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
++        tray_picture(ui, i, q.center(16.0, 16.0), &tip);
+     }
+     let s = ui.spot(q, &tip, 11.0, Act::Tray(i));
+     s.alt = Act::TrayMenu(i);
+@@ -215,12 +237,42 @@ fn drives(st: &State) -> &[Drive] {
+ fn drives_height(st: &State) -> f32 {
+     drives(st).len() as f32 * 54.0
+ }
++/// The icons in the background, without the last row.
++fn tray_height(st: &State) -> f32 {
++    match tray(st).len().div_ceil(TRAY_COLS) {
++        0 => 0.0,
++        rows => 28.0 + rows as f32 * 42.0 + 8.0,
++    }
++}
+ /// The icons in the background, and the last row.
+ fn foot_height(st: &State) -> f32 {
+-    match tray(st).len().div_ceil(TRAY_COLS) {
+-        0 => 36.0,
+-        rows => 28.0 + rows as f32 * 42.0 + 8.0 + 36.0,
++    tray_height(st) + 36.0
++}
++/// So many icons in the background that the panel would not fit on the screen even with the small tiles in a list. Then all
++/// between the volume and the last row is one list, so neither the icons nor the row below are cut off.
++fn crowded(st: &State, ctx: Ctx) -> bool {
++    if st.mixer || tray(st).is_empty() {
++        return false;
+     }
++    let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
++    let small = small_height(st).min(SMALL.1);
++    PAD * 2.0 + tiles_height(tiles(st, true).len(), WIDE) + sliders * 48.0 + small + drives_height(st) + foot_height(st) > ctx.h - 24.0 + 0.5
++}
++/// The heading of the icons in the background, with what can be done about them, and the icons.
++fn tray_block(ui: &mut Ui, a: &mut Rect, icons: &[usize], rows: usize) {
++    let c = ui.c;
++    let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
++    let label = tr("Pin icons");
++    let width = ui.p.measure(label, 13.0, 600) + 40.0;
++    ui.button(heading.cut_right(width), Some(g::PIN), label, Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
++    heading.cut_right(4.0);
++    // Icons of programs that were there before Smooth and did not answer yet, or that only Explorer knows.
++    let refresh = tr("Refresh");
++    ui.icon_button(heading.cut_right(28.0).center(28.0, 28.0), g::REFRESH, refresh, Act::TrayRefresh).tip = Some(refresh.into());
++    ui.text(tr("In the background"), heading, 12.5, 600, c.dim);
++    let shown = icons.len().min(rows.saturating_mul(TRAY_COLS));
++    tray_rows(ui, a, &icons[..shown], TRAY_COLS);
++    a.cut_top(8.0);
+ }
+ 
+ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
+@@ -497,6 +549,11 @@ fn main(ui: &mut Ui, mut a: Rect) {
+     toggle.role = Role::Toggle(st.mixer);
+     toggle.tip = Some(label.into());
+ 
++    if crowded(st, ui.ctx) {
++        let list = a.cut_top((a.h - 36.0).max(0.0));
++        ui.out.body = Some((list, small_height(st) + drives(st).len() as f32 * 54.0 + tray_height(st)));
++        return footer(ui, a);
++    }
+     // Use the tile area so the volume control and the tray stay under the pointer.
+     let all = small_height(st);
+     let mut area = a.cut_top(all.min((a.h - drives_height(st) - foot_height(st)).max(SMALL.1)));
+@@ -517,14 +574,16 @@ fn main(ui: &mut Ui, mut a: Rect) {
+     }
+     let icons = tray(st);
+     if !icons.is_empty() {
+-        let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
+-        let label = tr("Pin icons");
+-        let width = ui.p.measure(label, 13.0, 600) + 40.0;
+-        ui.button(heading.cut_right(width), Some(g::PIN), label, Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
+-        ui.text(tr("In the background"), heading, 12.5, 600, c.dim);
+-        tray_rows(ui, &mut a, &icons, TRAY_COLS);
+-        a.cut_top(8.0);
++        // With the mixer open there may be less room than they need: as many rows as fit.
++        let rows = ((a.h - 36.0 - 28.0 - 8.0 + 0.5) / 42.0).floor().max(1.0) as usize;
++        tray_block(ui, &mut a, &icons, rows);
+     }
++    footer(ui, a);
++}
++
++/// Battery, lock, settings and power.
++fn footer(ui: &mut Ui, mut a: Rect) {
++    let (st, c) = (ui.st, ui.c);
+     let mut foot = a.cut_top(36.0);
+     ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
+     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
+@@ -734,7 +793,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
+                     ui.icon_button(row.cut_right(28.0).center(28.0, 28.0), g::HIDE, tr("Hide this icon"), toggle_hidden(key)).tip = Some(tr("Hide this icon").into());
+                     row.cut_right(6.0);
+                 }
+-                ui.picture(&IconRef::File(format!("tray:{i}")), row.cut_left(22.0).center(16.0, 16.0));
++                tray_picture(ui, i, row.cut_left(22.0).center(16.0, 16.0), &label);
+                 row.cut_left(10.0);
+                 ui.text(&label, row, 13.0, 500, if hidden { c.dim } else { c.text });
+             }
+@@ -835,6 +894,14 @@ pub fn body(ui: &mut Ui, q: Quick) {
+             }
+         }
+         Quick::Main if st.mixer => sessions(ui, a),
++        Quick::Main if crowded(st, ui.ctx) => {
++            small_tiles(ui, a.cut_top(small_height(st)));
++            for d in drives(st) {
++                drive(ui, a.cut_top(46.0), d);
++                a.cut_top(8.0);
++            }
++            tray_block(ui, &mut a, &tray(st), usize::MAX);
++        }
+         Quick::Main => small_tiles(ui, a),
+     }
+ }
+@@ -956,6 +1023,34 @@ mod tests {
+         assert_eq!(session_height(&st), 560.0);
+     }
+     #[test]
++    fn many_tray_icons_scroll_instead_of_clipping_footer() {
++        use crate::ui::tests::{screen, state, Easel};
++        let easel = Easel::new();
++        let mut st = state();
++        for i in 0..120u32 {
++            let mut icon = smooth_platform::tray::Icon::default();
++            icon.uid = i;
++            icon.pin_key = format!("app:t:{i}");
++            st.tray.push(icon);
++        }
++        let ctx = screen(720.0);
++        assert!(crowded(&st, ctx));
++        let (w, h) = size(&st, ctx, Quick::Main);
++        assert!(h <= ctx.h - 24.0);
++        let out = easel.draw(&st, ctx, (w, h), |ui| draw(ui, Quick::Main));
++        // The last row stays in reach, and all the rest is one list.
++        assert_eq!(out.spots.iter().map(|s| s.r.bottom()).fold(0.0, f32::max), h - PAD);
++        let (area, whole) = out.body.unwrap();
++        assert!(area.h < whole);
++        let list = easel.draw(&st, ctx, (area.w, whole), |ui| body(ui, Quick::Main));
++        assert_eq!(list.spots.iter().filter(|s| matches!(s.act, Act::Tray(_))).count(), 120);
++        assert!(list.spots.iter().any(|s| matches!(s.act, Act::TrayRefresh)));
++        // Without a tip or a picture, an icon goes by its program.
++        assert_eq!(tray_label(&st, 5), "t");
++        st.tray.truncate(3);
++        assert!(!crowded(&st, ctx));
++    }
++    #[test]
+     fn project_opens_the_windows_chooser_and_offers_display_settings() {
+         use crate::ui::tests::{screen, state, Easel};
+         let mut st = state();
